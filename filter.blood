@@ -52,6 +52,14 @@ priv fn filter_node(kind: str) -> ScimFilterNode {
     }
 }
 
+// Operators for which an empty string comparison value matches
+// every present value; refused at parse time and never matched
+// for hand-built nodes.
+priv fn filter_empty_value_refused(operator: str) -> bool {
+    operator == "co" || operator == "sw" || operator == "ew"
+        || operator == "ne" || operator == "gt" || operator == "ge"
+}
+
 priv fn FilterParser.skip_ws(mut p: FilterParser) {
     loop {
         if p.pos >= p.input.len() { break }
@@ -59,6 +67,30 @@ priv fn FilterParser.skip_ws(mut p: FilterParser) {
         if b == 32 || b == 9 { p.pos = p.pos + 1 }
         else { break }
     }
+}
+
+// RFC 7644 section 3.4.2.2 ABNF: SP = 1*(" " / %x09) is
+// required between attrPath and compareOp, between compareOp
+// and compValue, around and/or, and after not. Accepting the
+// no-space spellings (userName eq"x", ..."and active..., not(...))
+// is a parser differential against every strict SCIM stack and
+// any filter-inspecting gateway in front of this one.
+priv fn FilterParser.take_sp(mut p: FilterParser) -> bool {
+    if p.pos >= p.input.len() { return false }
+    let b = p.input.byte(p.pos)
+    if b != 32 && b != 9 { return false }
+    p.skip_ws()
+    true
+}
+
+// True when SP then exactly this word follows, without
+// consuming anything on a miss (parse_and must not eat the SP
+// that parse_or needs to see).
+priv fn FilterParser.peek_sp_word(p: FilterParser, word: str) -> bool {
+    if p.pos >= p.input.len() { return false }
+    let b = p.input.byte(p.pos)
+    if b != 32 && b != 9 { return false }
+    p.peek_word(word)
 }
 
 priv fn filter_word_char(b: u8) -> bool {
@@ -105,6 +137,40 @@ priv fn filter_attr_char(b: u8) -> bool {
         || b == 58 || b == 46
 }
 
+// Core attribute roots (RFC 7643), lowercased. A qualified path
+// keeps its schema identity: urn:...:Group:userName and
+// urn:...:User:members name an attribute the named schema does
+// not own, so stripping the URN and treating the tail as a core
+// attribute of either resource is an alias, not a canonical form.
+priv fn scim_core_attr_root(root: str) -> bool {
+    let roots: Vec<str> = ["id", "externalid", "meta", "schemas",
+        "username", "name", "displayname", "nickname", "profileurl",
+        "title", "usertype", "preferredlanguage", "locale",
+        "timezone", "active", "password", "emails", "phonenumbers",
+        "ims", "photos", "addresses", "groups", "entitlements",
+        "roles", "x509certificates", "members"]
+    roots.contains(root)
+}
+
+priv fn filter_qualified_root_owned(schema: str, root: str) -> bool {
+    if root == "id" || root == "externalid" || root == "meta"
+        || root == "schemas" || root == "displayname" {
+        return true
+    }
+    if schema == SCIM_USER_SCHEMA {
+        let roots: Vec<str> = ["username", "name", "nickname",
+            "profileurl", "title", "usertype", "preferredlanguage",
+            "locale", "timezone", "active", "password", "emails",
+            "phonenumbers", "ims", "photos", "addresses", "groups",
+            "entitlements", "roles", "x509certificates"]
+        return roots.contains(root)
+    }
+    if schema == SCIM_GROUP_SCHEMA {
+        return root == "members"
+    }
+    false
+}
+
 priv fn filter_attr_path_error(path: str) -> str {
     if path.is_empty() || path.len() > 512 {
         return "scim filter: attribute path length is out of range"
@@ -113,21 +179,23 @@ priv fn filter_attr_path_error(path: str) -> str {
         return "scim filter: attribute path is malformed"
     }
     let tail = path.clone()
+    let schema = ""
     if path.contains(":") {
-        if !ascii_lower(path).starts_with("urn:") {
-            return "scim filter: qualified attribute path must be a urn"
+        // Only the two core schema URNs qualify an attribute
+        // here. Stripping an arbitrary URN prefix would let
+        // urn:evil:User:userName (or the Group schema on a
+        // User) address a core attribute it does not own;
+        // extension schemas are not modelled, as in decode.
+        if path.starts_with("${SCIM_USER_SCHEMA}:") {
+            schema = SCIM_USER_SCHEMA.clone()
+            tail = path[SCIM_USER_SCHEMA.len() + 1..path.len()].clone()
+        } else if path.starts_with("${SCIM_GROUP_SCHEMA}:") {
+            schema = SCIM_GROUP_SCHEMA.clone()
+            tail = path[SCIM_GROUP_SCHEMA.len() + 1..path.len()].clone()
+        } else {
+            return "scim filter: qualified attribute path must use a core schema urn"
         }
-        // The attribute name follows the last colon of the URN.
-        let i = path.len()
-        loop {
-            if i == 0 { break }
-            i = i - 1
-            if path.byte(i) == 58 {
-                tail = path[i + 1..path.len()].clone()
-                break
-            }
-        }
-        if tail.is_empty() {
+        if tail.is_empty() || tail.contains(":") {
             return "scim filter: attribute path is malformed"
         }
     }
@@ -148,31 +216,112 @@ priv fn filter_attr_path_error(path: str) -> str {
         if !first_ok {
             return "scim filter: attribute name is malformed"
         }
+        // Every character, not just the first: a patch path of
+        // "groups " or "groups/admins" must not slip past the
+        // readOnly root check on a spelling another applier
+        // trims or tokenizes back to groups.
+        let j: u64 = 0
+        loop {
+            if j >= segment.len() { break }
+            if !filter_word_char(segment.byte(j)) {
+                return "scim filter: attribute name is malformed"
+            }
+            j = j + 1
+        }
         i = i + 1
+    }
+    // Schema identity is checked before any URN stripping: a
+    // core-qualified root must belong to the named schema, and
+    // an unknown root under a core URN is refused rather than
+    // aliased onto a core attribute (extension attributes use
+    // an extension URN, never a core one).
+    if !schema.is_empty()
+        && !filter_qualified_root_owned(
+            schema, ascii_lower(segments[0])) {
+        return "scim filter: qualified attribute path names an attribute outside its core schema"
+    }
+    // A core root in sub-attribute position (x.active,
+    // name.groups, emails.id) is an alias spelling of that
+    // root; no core sub-attribute carries a core root name.
+    if segments.len() > 1
+        && scim_core_attr_root(ascii_lower(segments[1])) {
+        return "scim filter: attribute path sub-attribute aliases a core attribute"
+    }
+    // Password is write-only and never part of a returned
+    // representation, so it is not a filterable attribute:
+    // the evaluator document omits it, which made
+    // "password eq null" and "not (password pr)" match every
+    // user (including one with a password set) and turned a
+    // credential attribute into an enumeration oracle shape.
+    // Patch paths already refuse the root; this closes the
+    // filter spelling of the same attribute.
+    if ascii_lower(segments[0]) == "password" {
+        return "scim filter: password is not a filterable attribute"
     }
     ""
 }
 
-// The attribute name (with sub-attribute) a path addresses, URN
-// prefix stripped and lowercased, for evaluation.
-priv fn filter_attr_key(path: str) -> str {
-    let tail = path.clone()
-    if path.contains(":") {
-        let i = path.len()
-        loop {
-            if i == 0 { break }
-            i = i - 1
-            if path.byte(i) == 58 {
-                tail = path[i + 1..path.len()].clone()
-                break
-            }
-        }
+// True when a (possibly hand-built) node addresses the
+// write-only password attribute as root or sub-attribute.
+priv fn filter_path_is_password(path: str) -> bool {
+    let local = filter_attr_local_key(path)
+    let segments = local.split(".")
+    let i: u64 = 0
+    loop {
+        if i >= segments.len() { break }
+        if segments[i] == "password" { return true }
+        i = i + 1
     }
-    ascii_lower(tail)
+    false
+}
+
+// Canonical identity of the attribute a path addresses: a core
+// schema URN is retained (lowercased) so User and Group
+// attributes never collapse into one key, and any other
+// qualified path keeps its colons, so a hand-built filter node
+// addressing urn:evil:userName matches no field instead of
+// userName. Callers that need the bare field name extract it
+// explicitly with filter_attr_local_key, after the schema
+// ownership check in filter_attr_path_error (or the evaluator's
+// schema guard) has run.
+priv fn filter_attr_key(path: str) -> str {
+    ascii_lower(path)
+}
+
+priv fn filter_attr_local_key(path: str) -> str {
+    let canonical = filter_attr_key(path)
+    let user_prefix = "${ascii_lower(SCIM_USER_SCHEMA)}:"
+    if canonical.starts_with(user_prefix) {
+        return canonical[user_prefix.len()..canonical.len()].clone()
+    }
+    let group_prefix = "${ascii_lower(SCIM_GROUP_SCHEMA)}:"
+    if canonical.starts_with(group_prefix) {
+        return canonical[group_prefix.len()..canonical.len()].clone()
+    }
+    canonical
+}
+
+// The core schema a qualified path belongs to, "" when
+// unqualified or qualified by anything else.
+priv fn filter_attr_schema(path: str) -> str {
+    if path.starts_with("${SCIM_USER_SCHEMA}:") {
+        return SCIM_USER_SCHEMA.clone()
+    }
+    if path.starts_with("${SCIM_GROUP_SCHEMA}:") {
+        return SCIM_GROUP_SCHEMA.clone()
+    }
+    ""
 }
 
 priv fn FilterParser.parse_attr_path(mut p: FilterParser) -> Result<str, str> {
     p.skip_ws()
+    p.parse_attr_path_at()
+}
+
+// Attribute path at the current position, no leading SP: the
+// sub-attribute after a value path's "]" is written
+// emails[...].value, never "]. value".
+priv fn FilterParser.parse_attr_path_at(mut p: FilterParser) -> Result<str, str> {
     let start = p.pos
     loop {
         if p.pos >= p.input.len() { break }
@@ -349,7 +498,7 @@ priv fn FilterParser.parse_primary(mut p: FilterParser) -> Result<i64, str> {
     }
     let path_r = p.parse_attr_path()
     let path = match path_r { .Ok(v) => v, .Err(m) => return .Err(m) }
-    p.skip_ws()
+    // No SP before "[": valuePath is attrPath "[" valFilter "]".
     if p.pos < p.input.len() && p.input.byte(p.pos) == 91 {
         // Value path: attrPath "[" valFilter "]" ["." attrName]
         p.pos = p.pos + 1
@@ -363,7 +512,7 @@ priv fn FilterParser.parse_primary(mut p: FilterParser) -> Result<i64, str> {
         let sub_attr = ""
         if p.pos < p.input.len() && p.input.byte(p.pos) == 46 {
             p.pos = p.pos + 1
-            let sub_r = p.parse_attr_path()
+            let sub_r = p.parse_attr_path_at()
             let sub = match sub_r { .Ok(v) => v, .Err(m) => return .Err(m) }
             if sub.contains(".") || sub.contains(":") {
                 return .Err("scim filter: value path sub-attribute is malformed")
@@ -376,6 +525,9 @@ priv fn FilterParser.parse_primary(mut p: FilterParser) -> Result<i64, str> {
         node.left = inner
         p.depth = p.depth - 1
         return p.add_node(move node)
+    }
+    if !p.take_sp() {
+        return .Err("scim filter: space expected after ${path}")
     }
     let operators = ["eq", "ne", "co", "sw", "ew", "gt", "lt", "ge", "le", "pr"]
     let operator = ""
@@ -398,7 +550,9 @@ priv fn FilterParser.parse_primary(mut p: FilterParser) -> Result<i64, str> {
         p.depth = p.depth - 1
         return p.add_node(move node)
     }
-    p.skip_ws()
+    if !p.take_sp() {
+        return .Err("scim filter: space expected after ${operator}")
+    }
     let node = filter_node("compare")
     node.attr_path = path
     node.operator = operator.clone()
@@ -425,13 +579,23 @@ priv fn FilterParser.parse_primary(mut p: FilterParser) -> Result<i64, str> {
         && node.value_kind != "string" {
         return .Err("scim filter: ${operator} needs a string value")
     }
+    // An empty comparison string is a match-all enumeration
+    // oracle for co/sw/ew (every present value contains, starts
+    // with, and ends with "") and for ne/gt/ge. eq/lt/le against
+    // "" match nothing here and stay legal.
+    if node.value_kind == "string" && node.value_text.is_empty()
+        && filter_empty_value_refused(operator) {
+        return .Err("scim filter: ${operator} needs a non-empty string value")
+    }
     p.depth = p.depth - 1
     p.add_node(move node)
 }
 
 priv fn FilterParser.parse_unary(mut p: FilterParser) -> Result<i64, str> {
     if p.take_word("not") {
-        p.skip_ws()
+        if !p.take_sp() {
+            return .Err("scim filter: space expected after not")
+        }
         if p.pos >= p.input.len() || p.input.byte(p.pos) != 40 {
             return .Err("scim filter: not must be followed by a parenthesized filter")
         }
@@ -457,7 +621,12 @@ priv fn FilterParser.parse_and(mut p: FilterParser) -> Result<i64, str> {
     let left_r = p.parse_unary()
     let left = match left_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     loop {
-        if !p.take_word("and") { break }
+        if !p.peek_sp_word("and") { break }
+        p.skip_ws()
+        p.pos = p.pos + 3
+        if !p.take_sp() {
+            return .Err("scim filter: space expected after and")
+        }
         let right_r = p.parse_unary()
         let right = match right_r { .Ok(v) => v, .Err(m) => return .Err(m) }
         let node = filter_node("and")
@@ -473,7 +642,12 @@ priv fn FilterParser.parse_or(mut p: FilterParser) -> Result<i64, str> {
     let left_r = p.parse_and()
     let left = match left_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     loop {
-        if !p.take_word("or") { break }
+        if !p.peek_sp_word("or") { break }
+        p.skip_ws()
+        p.pos = p.pos + 2
+        if !p.take_sp() {
+            return .Err("scim filter: space expected after or")
+        }
         let right_r = p.parse_and()
         let right = match right_r { .Ok(v) => v, .Err(m) => return .Err(m) }
         let node = filter_node("or")
@@ -489,8 +663,17 @@ pub fn scim_filter_parse(input: str) -> Result<ScimFilter, str> {
     if input.is_empty() || input.len() > 4096 {
         return .Err("scim filter: length is out of range")
     }
-    if has_control(input) {
-        return .Err("scim filter: contains a control character")
+    // Tab is legal SP in the ABNF and must work as a separator;
+    // every other control (CR, LF, NUL, ...) is refused. A tab
+    // inside a string literal is still refused by parse_string.
+    let ci: u64 = 0
+    loop {
+        if ci >= input.len() { break }
+        let b = input.byte(ci)
+        if (b < 32 && b != 9) || b == 127 {
+            return .Err("scim filter: contains a control character")
+        }
+        ci = ci + 1
     }
     let parser = FilterParser {
         input: input.clone(), pos: 0,
@@ -505,7 +688,12 @@ pub fn scim_filter_parse(input: str) -> Result<ScimFilter, str> {
     .Ok(ScimFilter { nodes: parser.nodes, root: root.to_u64() })
 }
 
-priv fn scim_filter_node_string(filter: ScimFilter, index: i64) -> str {
+priv fn scim_filter_node_string(filter: ScimFilter, index: i64, depth: u64) -> str {
+    // ScimFilter fields are public, so a hand-built or
+    // deserialized filter can be cyclic; the parser caps nodes
+    // at 256, and anything deeper than that is not a filter it
+    // produced. Bound the recursion instead of overflowing.
+    if depth > 300 { return "" }
     if index < 0 || index.to_u64() >= filter.nodes.len() { return "" }
     let node = filter.nodes[index.to_u64()]
     if node.kind == "compare" {
@@ -524,7 +712,7 @@ priv fn scim_filter_node_string(filter: ScimFilter, index: i64) -> str {
         return "${node.attr_path} pr"
     }
     if node.kind == "value_path" {
-        let inner = scim_filter_node_string(filter, node.left)
+        let inner = scim_filter_node_string(filter, node.left, depth + 1)
         let suffix = if node.sub_attr.is_empty() {
             ""
         } else {
@@ -533,14 +721,90 @@ priv fn scim_filter_node_string(filter: ScimFilter, index: i64) -> str {
         return "${node.attr_path}[${inner}]${suffix}"
     }
     if node.kind == "not" {
-        return "not (${scim_filter_node_string(filter, node.left)})"
+        return "not (${scim_filter_node_string(filter, node.left, depth + 1)})"
     }
-    "(${scim_filter_node_string(filter, node.left)} ${node.kind} ${scim_filter_node_string(filter, node.right)})"
+    "(${scim_filter_node_string(filter, node.left, depth + 1)} ${node.kind} ${scim_filter_node_string(filter, node.right, depth + 1)})"
+}
+
+// A parser-produced filter is a tree of at most 256 nodes.
+// The public fields also admit hand-built or deserialized
+// graphs: cycles, dangling indices, and unbounded depth must
+// be refused up front, because a depth cap inside evaluation
+// returns a boolean a surrounding not would flip into a match.
+priv fn filter_graph_ok(filter: ScimFilter, index: i64, mut visiting: Vec<i64>, depth: u64) -> bool {
+    if depth > 300 { return false }
+    if index < 0 || index.to_u64() >= filter.nodes.len() {
+        return false
+    }
+    if visiting.contains(index) { return false }
+    let node = filter.nodes[index.to_u64()]
+    if node.kind == "and" || node.kind == "or" {
+        visiting.push(index)
+        let ok = filter_graph_ok(filter, node.left, mut visiting, depth + 1)
+            && filter_graph_ok(filter, node.right, mut visiting, depth + 1)
+        visiting = visiting.slice(0, visiting.len() - 1)
+        return ok
+    }
+    if node.kind == "not" || node.kind == "value_path" {
+        // A hand-built value path over password (or selecting
+        // it as sub-attribute) is refused as a graph, so a
+        // surrounding not cannot flip it into a match either.
+        if node.kind == "value_path"
+            && (filter_path_is_password(node.attr_path)
+                || filter_path_is_password(node.sub_attr)) {
+            return false
+        }
+        visiting.push(index)
+        let ok = filter_graph_ok(filter, node.left, mut visiting, depth + 1)
+        visiting = visiting.slice(0, visiting.len() - 1)
+        return ok
+    }
+    if node.kind == "present" {
+        return node.operator == "pr" && !node.attr_path.is_empty()
+            && !filter_path_is_password(node.attr_path)
+    }
+    if node.kind != "compare" || node.attr_path.is_empty()
+        || filter_path_is_password(node.attr_path) {
+        return false
+    }
+    // A hand-built compare with an unknown operator or value
+    // kind matches nothing on its own, but a surrounding not
+    // would flip that into a match; refuse the graph instead.
+    // Same for the empty-string match-all operators the parser
+    // refuses, so to_string never renders a filter the parser
+    // would reject.
+    let operators: Vec<str> = ["eq", "ne", "co", "sw", "ew", "gt", "lt", "ge", "le"]
+    if !operators.contains(node.operator) { return false }
+    if node.value_kind != "string" && node.value_kind != "boolean"
+        && node.value_kind != "null" && node.value_kind != "number" {
+        return false
+    }
+    if (node.operator == "co" || node.operator == "sw"
+            || node.operator == "ew")
+        && node.value_kind != "string" {
+        return false
+    }
+    if node.value_kind == "string" && node.value_text.is_empty()
+        && filter_empty_value_refused(node.operator) {
+        return false
+    }
+    true
+}
+
+priv fn filter_is_well_formed(filter: ScimFilter) -> bool {
+    if filter.nodes.is_empty() || filter.nodes.len() > 4096 {
+        return false
+    }
+    let visiting = Vec.new<i64>()
+    filter_graph_ok(
+        filter, filter.root.to_i64(), mut visiting, 0)
 }
 
 // Canonical text form; parsing it yields the same canonical form.
+// A malformed hand-built filter renders as the empty string.
 pub fn scim_filter_to_string(filter: ScimFilter) -> str {
-    scim_filter_node_string(filter, filter.root.to_i64())
+    if !filter_is_well_formed(filter) { return "" }
+    scim_filter_node_string(filter, filter.root.to_i64(), 0)
 }
 
 // ---------- evaluation ----------
@@ -588,6 +852,22 @@ priv fn filter_add_field(mut doc: FilterDocument, path: str, value: str) {
     doc.fields.push(FilterField {
         path: path.clone(),
         values: [filter_str_value(value)],
+    })
+}
+
+// Presence-only marker for complex attributes (name, meta,
+// addresses): pr must answer for the attribute itself, but no
+// string comparison may match against it.
+priv fn filter_add_presence(mut doc: FilterDocument, path: str) {
+    let i: u64 = 0
+    loop {
+        if i >= doc.fields.len() { break }
+        if doc.fields[i].path == path { return }
+        i = i + 1
+    }
+    doc.fields.push(FilterField {
+        path: path.clone(),
+        values: [FilterValue { kind: "present", text: "", boolean: false }],
     })
 }
 
@@ -695,6 +975,30 @@ priv fn scim_user_document(user: ScimUser) -> FilterDocument {
         i = i + 1
     }
     filter_add_meta(mut doc, user.meta)
+    let si: u64 = 0
+    loop {
+        if si >= user.schemas.len() { break }
+        filter_add_field(mut doc, "schemas", user.schemas[si])
+        si = si + 1
+    }
+    if !user.name.formatted.is_empty()
+        || !user.name.given_name.is_empty()
+        || !user.name.family_name.is_empty()
+        || !user.name.middle_name.is_empty()
+        || !user.name.honorific_prefix.is_empty()
+        || !user.name.honorific_suffix.is_empty() {
+        filter_add_presence(mut doc, "name")
+    }
+    if !user.meta.resource_type.is_empty()
+        || !user.meta.created.is_empty()
+        || !user.meta.last_modified.is_empty()
+        || !user.meta.location.is_empty()
+        || !user.meta.version.is_empty() {
+        filter_add_presence(mut doc, "meta")
+    }
+    if !user.addresses.is_empty() {
+        filter_add_presence(mut doc, "addresses")
+    }
     doc
 }
 
@@ -727,6 +1031,19 @@ priv fn scim_group_document(group: ScimGroup) -> FilterDocument {
         i = i + 1
     }
     filter_add_meta(mut doc, group.meta)
+    let si: u64 = 0
+    loop {
+        if si >= group.schemas.len() { break }
+        filter_add_field(mut doc, "schemas", group.schemas[si])
+        si = si + 1
+    }
+    if !group.meta.resource_type.is_empty()
+        || !group.meta.created.is_empty()
+        || !group.meta.last_modified.is_empty()
+        || !group.meta.location.is_empty()
+        || !group.meta.version.is_empty() {
+        filter_add_presence(mut doc, "meta")
+    }
     doc
 }
 
@@ -742,7 +1059,27 @@ priv fn filter_field_values(doc: FilterDocument, path: str) -> Vec<FilterValue> 
     Vec.new<FilterValue>()
 }
 
-priv fn filter_compare_one(operator: str, actual: FilterValue, node: ScimFilterNode) -> bool {
+priv fn filter_fraction_key(s: str) -> str {
+    let dot = (try s.find(".")).ok()
+    if dot is .None { return "000000000" }
+    let start = (dot ?? 0) + 1
+    let digits = ""
+    let i = start
+    loop {
+        if i >= s.len() || digits.len() >= 9 { break }
+        let b = s.byte(i)
+        if b < 48 || b > 57 { break }
+        digits.push(s[i..i + 1])
+        i = i + 1
+    }
+    loop {
+        if digits.len() >= 9 { break }
+        digits.push("0")
+    }
+    digits
+}
+
+priv fn filter_compare_one(operator: str, actual: FilterValue, node: ScimFilterNode, path: str) -> bool {
     if node.value_kind == "boolean" {
         if actual.kind != "boolean" { return false }
         if operator == "eq" { return actual.boolean == node.value_bool }
@@ -750,23 +1087,48 @@ priv fn filter_compare_one(operator: str, actual: FilterValue, node: ScimFilterN
         return false
     }
     if node.value_kind == "number" {
-        let actual_parsed = (try std.num.parse_f64(actual.text)).ok()
-        if actual.kind != "string" || actual_parsed is .None {
-            return false
-        }
-        let actual_number = actual_parsed ?? 0.0
-        let wanted_number = std.num.parse_f64(node.value_text) ?? 0.0
-        if operator == "eq" { return actual_number == wanted_number }
-        if operator == "ne" { return actual_number != wanted_number }
-        if operator == "gt" { return actual_number > wanted_number }
-        if operator == "lt" { return actual_number < wanted_number }
-        if operator == "ge" { return actual_number >= wanted_number }
-        if operator == "le" { return actual_number <= wanted_number }
+        // No core User/Group attribute is numeric. Coercing a
+        // string identity through f64 made
+        // externalId eq 9007199254740993 match the stored
+        // "9007199254740992"; a number comparison is a type
+        // mismatch here and matches nothing.
         return false
     }
     if actual.kind != "string" { return false }
-    let a = ascii_lower(actual.text)
-    let b = ascii_lower(node.value_text)
+    if (path == "meta.created" || path == "meta.lastmodified")
+        && operator != "co" && operator != "sw" && operator != "ew" {
+        // DateTime attributes compare chronologically, not
+        // lexicographically: 01:00+01:00 is 00:00Z.
+        let actual_epoch = iso8601_parse(actual.text)
+        let wanted_epoch = iso8601_parse(node.value_text)
+        if actual_epoch is .Ok(av) && wanted_epoch is .Ok(wv) {
+            // Compare the epoch numerically first, then the
+            // zero-padded fraction within the same second.
+            if av != wv {
+                if operator == "eq" { return false }
+                if operator == "ne" { return true }
+                if operator == "gt" { return av > wv }
+                if operator == "lt" { return av < wv }
+                if operator == "ge" { return av > wv }
+                if operator == "le" { return av < wv }
+                return false
+            }
+            let a_frac = filter_fraction_key(actual.text)
+            let b_frac = filter_fraction_key(node.value_text)
+            if operator == "eq" { return a_frac == b_frac }
+            if operator == "ne" { return a_frac != b_frac }
+            if operator == "gt" { return a_frac > b_frac }
+            if operator == "lt" { return a_frac < b_frac }
+            if operator == "ge" { return a_frac >= b_frac }
+            if operator == "le" { return a_frac <= b_frac }
+            return false
+        }
+    }
+    if node.value_text.is_empty() && filter_empty_value_refused(operator) {
+        return false
+    }
+    let a = case_fold(actual.text)
+    let b = case_fold(node.value_text)
     if operator == "eq" { return a == b }
     if operator == "ne" { return a != b }
     if operator == "co" { return a.contains(b) }
@@ -779,22 +1141,29 @@ priv fn filter_compare_one(operator: str, actual: FilterValue, node: ScimFilterN
     false
 }
 
-priv fn filter_eval_node(filter: ScimFilter, index: i64, doc: FilterDocument) -> bool {
+priv fn filter_eval_node(filter: ScimFilter, index: i64, doc: FilterDocument, schema: str, depth: u64) -> bool {
+    // Hand-built filters can be cyclic (public fields); the
+    // parser's 256-node cap bounds real filters well under this.
+    if depth > 300 { return false }
     if index < 0 || index.to_u64() >= filter.nodes.len() { return false }
     let node = filter.nodes[index.to_u64()]
     if node.kind == "and" {
-        return filter_eval_node(filter, node.left, doc)
-            && filter_eval_node(filter, node.right, doc)
+        return filter_eval_node(filter, node.left, doc, schema, depth + 1)
+            && filter_eval_node(filter, node.right, doc, schema, depth + 1)
     }
     if node.kind == "or" {
-        return filter_eval_node(filter, node.left, doc)
-            || filter_eval_node(filter, node.right, doc)
+        return filter_eval_node(filter, node.left, doc, schema, depth + 1)
+            || filter_eval_node(filter, node.right, doc, schema, depth + 1)
     }
     if node.kind == "not" {
-        return !filter_eval_node(filter, node.left, doc)
+        return !filter_eval_node(filter, node.left, doc, schema, depth + 1)
     }
     if node.kind == "value_path" {
-        let attr = filter_attr_key(node.attr_path)
+        let path_schema = filter_attr_schema(node.attr_path)
+        if node.attr_path.contains(":") && path_schema != schema {
+            return false
+        }
+        let attr = filter_attr_local_key(node.attr_path)
         let i: u64 = 0
         loop {
             if i >= doc.elements.len() { break }
@@ -804,7 +1173,7 @@ priv fn filter_eval_node(filter: ScimFilter, index: i64, doc: FilterDocument) ->
                     fields: element.fields.clone(),
                     elements: Vec.new<FilterElement>(),
                 }
-                if filter_eval_node(filter, node.left, element_doc) {
+                if filter_eval_node(filter, node.left, element_doc, schema, depth + 1) {
                     if node.sub_attr.is_empty() { return true }
                     let values = filter_field_values(
                         element_doc, ascii_lower(node.sub_attr))
@@ -815,7 +1184,14 @@ priv fn filter_eval_node(filter: ScimFilter, index: i64, doc: FilterDocument) ->
         }
         return false
     }
-    let values = filter_field_values(doc, filter_attr_key(node.attr_path))
+    // A Group-schema path never matches a User document (and
+    // vice versa) even when the attribute name coincides.
+    let compare_schema = filter_attr_schema(node.attr_path)
+    if node.attr_path.contains(":") && compare_schema != schema {
+        return false
+    }
+    let attr_key = filter_attr_local_key(node.attr_path)
+    let values = filter_field_values(doc, attr_key)
     if node.kind == "present" {
         return !values.is_empty()
     }
@@ -826,23 +1202,33 @@ priv fn filter_eval_node(filter: ScimFilter, index: i64, doc: FilterDocument) ->
     }
     if values.is_empty() { return false }
     if node.operator == "ne" {
-        // Present, and no value equals the comparison value.
+        // Present, type-compatible, and no value equals the
+        // comparison value. A type-mismatched ne (userName ne
+        // true, externalId ne 123) matches nothing instead of
+        // everything present.
+        let compatible = false
         let i: u64 = 0
         loop {
             if i >= values.len() { break }
+            if (node.value_kind == "boolean"
+                    && values[i].kind == "boolean")
+                || (node.value_kind == "string"
+                    && values[i].kind == "string") {
+                compatible = true
+            }
             let eq_node = node
             eq_node.operator = "eq"
-            if filter_compare_one("eq", values[i], eq_node) {
+            if filter_compare_one("eq", values[i], eq_node, attr_key) {
                 return false
             }
             i = i + 1
         }
-        return true
+        return compatible
     }
     let i: u64 = 0
     loop {
         if i >= values.len() { break }
-        if filter_compare_one(node.operator, values[i], node) {
+        if filter_compare_one(node.operator, values[i], node, attr_key) {
             return true
         }
         i = i + 1
@@ -851,11 +1237,13 @@ priv fn filter_eval_node(filter: ScimFilter, index: i64, doc: FilterDocument) ->
 }
 
 pub fn scim_filter_matches_user(filter: ScimFilter, user: ScimUser) -> bool {
-    filter_eval_node(filter, filter.root.to_i64(), scim_user_document(user))
+    if !filter_is_well_formed(filter) { return false }
+    filter_eval_node(filter, filter.root.to_i64(), scim_user_document(user), SCIM_USER_SCHEMA, 0)
 }
 
 pub fn scim_filter_matches_group(filter: ScimFilter, group: ScimGroup) -> bool {
-    filter_eval_node(filter, filter.root.to_i64(), scim_group_document(group))
+    if !filter_is_well_formed(filter) { return false }
+    filter_eval_node(filter, filter.root.to_i64(), scim_group_document(group), SCIM_GROUP_SCHEMA, 0)
 }
 
 // Tenant-scoped evaluation: an unscoped resource or a resource

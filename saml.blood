@@ -139,7 +139,8 @@ pub fn iso8601_parse(s: str) -> Result<i64, str> {
         && s.byte(pos + 3) == 58 {
         let oh = digits_at(s, pos + 1, 2)
         let om = digits_at(s, pos + 4, 2)
-        if oh < 0 || oh > 14 || om < 0 || om > 59 {
+        if oh < 0 || oh > 14 || om < 0 || om > 59
+            || (oh == 14 && om > 0) {
             return .Err("timestamp zone offset is out of range")
         }
         offset_seconds = oh * 3600 + om * 60
@@ -313,6 +314,7 @@ priv fn xml_skip_ws(xml: str, pos: u64) -> u64 {
 
 priv fn utf8_push(mut buf: Vec<u8>, codepoint: i64) -> Result<(), str> {
     if codepoint < 1 || codepoint > 1114111
+        || codepoint == 65534 || codepoint == 65535
         || (codepoint >= 55296 && codepoint <= 57343)
         || (codepoint < 32 && codepoint != 9 && codepoint != 10
             && codepoint != 13) {
@@ -339,13 +341,48 @@ priv fn utf8_push(mut buf: Vec<u8>, codepoint: i64) -> Result<(), str> {
 // Decodes entity and character references in a text or attribute
 // chunk. Unknown entities are refused, which also shuts the door
 // on entity-expansion attacks: there is no DTD to define them in.
-priv fn xml_unescape(chunk: str) -> Result<str, str> {
+priv fn xml_unescape(chunk: str, is_attr: bool) -> Result<str, str> {
+    if !is_attr && chunk.contains("]]>") {
+        return .Err("xml: ]]> is refused in text")
+    }
+    // Literal U+FFFE/U+FFFF are not XML 1.0 characters either.
+    let scan: u64 = 0
+    loop {
+        if scan + 2 >= chunk.len() { break }
+        if chunk.byte(scan) == 239 && chunk.byte(scan + 1) == 191
+            && (chunk.byte(scan + 2) == 190
+                || chunk.byte(scan + 2) == 191) {
+            return .Err("xml: noncharacter is refused")
+        }
+        scan = scan + 1
+    }
     let out = Vec.new<u8>()
     let i: u64 = 0
     loop {
         if i >= chunk.len() { break }
         let b = chunk.byte(i)
         if b != 38 {
+            // Literal controls are not XML 1.0 characters;
+            // only tab/LF/CR may appear raw.
+            if b < 32 && b != 9 && b != 10 && b != 13 {
+                return .Err("xml: literal control character is refused")
+            }
+            if b == 13 {
+                // Line-ending normalization (CRLF/CR -> LF),
+                // then attribute normalization (LF -> space).
+                // Character references are not normalized.
+                out.push(if is_attr { 32 } else { 10 })
+                i = i + 1
+                if i < chunk.len() && chunk.byte(i) == 10 {
+                    i = i + 1
+                }
+                continue
+            }
+            if is_attr && (b == 9 || b == 10) {
+                out.push(32)
+                i = i + 1
+                continue
+            }
             out.push(b)
             i = i + 1
             continue
@@ -360,7 +397,7 @@ priv fn xml_unescape(chunk: str) -> Result<str, str> {
         else if entity == "gt" { out.push(62) }
         else if entity == "quot" { out.push(34) }
         else if entity == "apos" { out.push(39) }
-        else if entity.starts_with("#x") || entity.starts_with("#X") {
+        else if entity.starts_with("#x") {
             let value: i64 = 0
             let j: u64 = 2
             if entity.len() <= 2 { return .Err("xml: character reference is malformed") }
@@ -397,7 +434,7 @@ priv fn xml_unescape(chunk: str) -> Result<str, str> {
                 .Err(m) => return .Err(m),
             }
         } else {
-            return .Err("xml: entity &${entity}; is refused")
+            return .Err("xml: entity reference is refused")
         }
         i = i + rel + 1
     }
@@ -408,6 +445,46 @@ priv fn xml_qname_prefix(qname: str) -> str {
     let colon = (try qname.find(":")).ok()
     if colon is .Some(ci) {
         return qname[0..ci].clone()
+    }
+    ""
+}
+
+priv fn xml_ncname_error(name: str) -> str {
+    if name.is_empty() { return "xml: name is malformed" }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 95
+            || (i > 0 && ((b >= 48 && b <= 57) || b == 45 || b == 46))
+        if !ok { return "xml: name is malformed" }
+        i = i + 1
+    }
+    ""
+}
+
+// Exactly prefix:local or local, both NCNames. a:b:c,
+// xmlns:a:b, a: and :a are not QNames and other parsers refuse
+// them; accepting them is a parser differential.
+priv fn xml_qname_error(qname: str, is_attr: bool) -> str {
+    let colon = (try qname.find(":")).ok()
+    if colon is .None {
+        return xml_ncname_error(qname)
+    }
+    let ci = colon ?? 0
+    let prefix = qname[0..ci].clone()
+    let local = qname[ci + 1..qname.len()].clone()
+    if local.contains(":") { return "xml: name is malformed" }
+    let e = xml_ncname_error(prefix)
+    if !e.is_empty() { return e }
+    e = xml_ncname_error(local)
+    if !e.is_empty() { return e }
+    if !is_attr && (prefix == "xmlns" || prefix == "xml") {
+        return "xml: reserved prefix must not name an element"
+    }
+    if is_attr && prefix == "xmlns" && local == "xmlns" {
+        return "xml: xmlns prefix must not be redeclared"
     }
     ""
 }
@@ -449,14 +526,13 @@ priv fn xml_parse_element(xml: str, pos: u64, depth: u64, ns_prefixes: Vec<str>,
     }
     if cur == name_start { return .Err("xml: element name is malformed") }
     let qname = xml[name_start..cur].clone()
-    if qname.starts_with(":") || qname.ends_with(":")
-        || qname.contains("::") {
-        return .Err("xml: element name is malformed")
-    }
+    let qname_e = xml_qname_error(qname, false)
+    if !qname_e.is_empty() { return .Err(qname_e) }
     let raw_keys = Vec.new<str>()
     let raw_values = Vec.new<str>()
     let self_closing = false
     loop {
+        let ws_start = cur
         cur = xml_skip_ws(xml, cur)
         if cur + 1 < xml.len() && xml.byte(cur) == 47 && xml.byte(cur + 1) == 62 {
             self_closing = true
@@ -468,6 +544,11 @@ priv fn xml_parse_element(xml: str, pos: u64, depth: u64, ns_prefixes: Vec<str>,
             break
         }
         if cur >= xml.len() { return .Err("xml: truncated tag") }
+        // <e a="1"b="2"/> is not XML; attributes need a
+        // whitespace separator from the name/previous value.
+        if cur == ws_start {
+            return .Err("xml: attribute needs a whitespace separator")
+        }
         if raw_keys.len() >= 64 {
             return .Err("xml: too many attributes")
         }
@@ -479,12 +560,10 @@ priv fn xml_parse_element(xml: str, pos: u64, depth: u64, ns_prefixes: Vec<str>,
         }
         if cur == attr_start { return .Err("xml: attribute name is malformed") }
         let attr_name = xml[attr_start..cur].clone()
-        if attr_name.starts_with(":") || attr_name.ends_with(":")
-            || attr_name.contains("::") {
-            return .Err("xml: attribute name is malformed")
-        }
+        let attr_e = xml_qname_error(attr_name, true)
+        if !attr_e.is_empty() { return .Err(attr_e) }
         if raw_keys.contains(attr_name) {
-            return .Err("xml: duplicate attribute ${attr_name}")
+            return .Err("xml: duplicate attribute")
         }
         cur = xml_skip_ws(xml, cur)
         if cur >= xml.len() || xml.byte(cur) != 61 {
@@ -506,7 +585,7 @@ priv fn xml_parse_element(xml: str, pos: u64, depth: u64, ns_prefixes: Vec<str>,
         }
         let raw_value = xml[value_start..cur].clone()
         cur = cur + 1
-        let value_r = xml_unescape(raw_value)
+        let value_r = xml_unescape(raw_value, true)
         let value = match value_r {
             .Ok(v) => v,
             .Err(m) => return .Err(m),
@@ -535,6 +614,12 @@ priv fn xml_parse_element(xml: str, pos: u64, depth: u64, ns_prefixes: Vec<str>,
             if declared_prefix == "xml" && uri != XML_NS {
                 return .Err("xml: xml prefix must bind to its standard namespace")
             }
+            // The XML namespace belongs to the xml prefix alone:
+            // binding another prefix (or the default) to it makes
+            // a:id an expanded {XML_NS}id shadow identifier.
+            if declared_prefix != "xml" && uri == XML_NS {
+                return .Err("xml: xml namespace must not be bound to another prefix")
+            }
             if !declared_prefix.is_empty() && uri.is_empty() {
                 return .Err("xml: namespace prefix must not bind to an empty uri")
             }
@@ -556,7 +641,7 @@ priv fn xml_parse_element(xml: str, pos: u64, depth: u64, ns_prefixes: Vec<str>,
         }
         let found = xml_ns_lookup(eff_prefixes, eff_uris, elem_prefix)
         if found is .None {
-            return .Err("xml: unbound namespace prefix ${elem_prefix}")
+            return .Err("xml: unbound namespace prefix")
         }
         namespace_uri = found ?? ""
     }
@@ -656,7 +741,7 @@ priv fn xml_parse_element(xml: str, pos: u64, depth: u64, ns_prefixes: Vec<str>,
                 cur = cur + 1
             }
             let raw_text = xml[text_start..cur].clone()
-            let text_r = xml_unescape(raw_text)
+            let text_r = xml_unescape(raw_text, false)
             let text = match text_r {
                 .Ok(v) => v,
                 .Err(m) => return .Err(m),
@@ -678,6 +763,10 @@ priv fn xml_declaration_error(xml: str) -> str {
     if decl.contains("<") { return "xml: declaration is malformed" }
     let parts = decl.split(" ")
     let seen_version = false
+    // Pseudo-attributes appear at most once and in the order
+    // version, encoding, standalone; duplicates or reordering
+    // are refused by strict parsers and must not parse here.
+    let stage: i64 = -1
     let i: u64 = 0
     loop {
         if i >= parts.len() { break }
@@ -687,14 +776,26 @@ priv fn xml_declaration_error(xml: str) -> str {
                 if part != "version=\"1.0\"" && part != "version='1.0'" {
                     return "xml: only version 1.0 is accepted"
                 }
+                if stage >= 0 {
+                    return "xml: declaration attribute is duplicated or out of order"
+                }
+                stage = 0
                 seen_version = true
             } else if part.starts_with("encoding=") {
+                if stage >= 1 {
+                    return "xml: declaration attribute is duplicated or out of order"
+                }
+                stage = 1
                 let lower = ascii_lower(part)
                 if lower != "encoding=\"utf-8\""
                     && lower != "encoding='utf-8'" {
                     return "xml: only utf-8 encoding is accepted"
                 }
             } else if part.starts_with("standalone=") {
+                if stage >= 2 {
+                    return "xml: declaration attribute is duplicated or out of order"
+                }
+                stage = 2
                 if part != "standalone=\"yes\"" && part != "standalone=\"no\""
                     && part != "standalone='yes'" && part != "standalone='no'" {
                     return "xml: standalone value is malformed"
@@ -713,26 +814,33 @@ pub fn xml_parse_document(xml: str) -> Result<XmlNode, str> {
     if xml.is_empty() || xml.len() > 262144 {
         return .Err("xml: document size is out of range")
     }
+    // One UTF-8 BOM is an encoding signature every conforming
+    // parser strips; a second one is content and fails below.
+    let doc = if xml.starts_with("\u{feff}") {
+        xml[3..xml.len()].clone()
+    } else {
+        xml.clone()
+    }
     let pos: u64 = 0
-    if xml.starts_with("<?") {
+    if doc.starts_with("<?") {
         // Only a strict XML 1.0 / UTF-8 declaration is accepted:
         // <?xmlfoo?>, a non-UTF-8 encoding, or a missing version
         // are refused rather than silently reinterpreted.
-        let decl_e = xml_declaration_error(xml)
+        let decl_e = xml_declaration_error(doc)
         if !decl_e.is_empty() { return .Err(decl_e) }
-        let end = (try xml.find("?>")).ok()
+        let end = (try doc.find("?>")).ok()
         if end is .None { return .Err("xml: declaration is not closed") }
         pos = (end ?? 0) + 2
     }
-    pos = xml_skip_ws(xml, pos)
+    pos = xml_skip_ws(doc, pos)
     let root_r = xml_parse_element(
-        xml, pos, 0, Vec.new<str>(), Vec.new<str>())
+        doc, pos, 0, Vec.new<str>(), Vec.new<str>())
     let root = match root_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let tail = xml_skip_ws(xml, root.next_pos)
-    if tail != xml.len() {
+    let tail = xml_skip_ws(doc, root.next_pos)
+    if tail != doc.len() {
         return .Err("xml: content after the root element")
     }
     .Ok(root.node)
@@ -815,7 +923,40 @@ priv fn xml_time_attr(node: XmlNode, name: str, required: bool) -> Result<i64, s
         }
         return .Ok(0)
     }
-    iso8601_parse(v ?? "")
+    let value = v ?? ""
+    let parsed_r = iso8601_parse(value)
+    let parsed = match parsed_r {
+        .Ok(v2) => v2,
+        .Err(m) => return .Err(m),
+    }
+    // A non-zero fraction truncates toward the past in epoch
+    // seconds: NotBefore="...00.999Z" would cover a now it has
+    // not reached yet. Refuse it rather than round in a
+    // direction that is wrong for one of the bounds; an
+    // all-zero fraction is exact and stays legal.
+    let dot = (try value.find(".")).ok()
+    if dot is .Some(di) {
+        let j = di + 1
+        loop {
+            if j >= value.len() { break }
+            let b = value.byte(j)
+            if b < 48 || b > 57 { break }
+            if b != 48 {
+                return .Err("saml: timestamp fractional seconds are refused")
+            }
+            j = j + 1
+        }
+    }
+    .Ok(parsed)
+}
+
+priv fn xml_time_attr_opt(node: XmlNode, name: str) -> Result<Option<i64>, str> {
+    if xml_attr(node, name) is .None { return .Ok(.None) }
+    let r = xml_time_attr(node, name, true)
+    match r {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(m) => .Err(m),
+    }
 }
 
 // ---------- SAML configuration and AuthnRequest ----------
@@ -843,11 +984,45 @@ priv fn entity_id_error(entity_id: str) -> str {
         return "entity id contains space or control"
     }
     if entity_id.contains("<") || entity_id.contains(">")
-        || entity_id.contains("\"") || entity_id.contains("'") {
+        || entity_id.contains("\"") || entity_id.contains("'")
+        || entity_id.contains("\\") {
         return "entity id contains a refused character"
     }
-    if !entity_id.contains(":") {
+    // A URI scheme, not merely a colon somewhere: ":" alone
+    // and "javascript:alert(1)" both passed a contains(":")
+    // check, and an entity ID / NameID format / AuthnContext
+    // class is exactly the string a caller may render as a
+    // link or compare against a pinned value. Scheme syntax
+    // is RFC 3986 (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ))
+    // with a non-empty remainder; script, data, and local-file
+    // schemes refuse in any casing. Exotic federation URIs
+    // (https with a query, urn:...) stay legal.
+    let colon = (try entity_id.find(":")).ok()
+    if colon is .None {
         return "entity id must be a URI or URN"
+    }
+    let ci = colon ?? 0
+    if ci == 0 || ci + 1 >= entity_id.len() {
+        return "entity id must be a URI or URN"
+    }
+    let scheme = ascii_lower(entity_id[0..ci].clone())
+    let first = scheme.byte(0)
+    if first < 97 || first > 122 {
+        return "entity id must be a URI or URN"
+    }
+    let i: u64 = 1
+    loop {
+        if i >= scheme.len() { break }
+        let b = scheme.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 43 || b == 45 || b == 46
+        if !ok { return "entity id must be a URI or URN" }
+        i = i + 1
+    }
+    if scheme == "javascript" || scheme == "data"
+        || scheme == "vbscript" || scheme == "file"
+        || scheme == "blob" || scheme == "about" {
+        return "entity id scheme is refused"
     }
     ""
 }
@@ -870,20 +1045,20 @@ priv fn saml_config_error(sp: SamlSpConfig, idp: SamlIdpConfig) -> str {
     ""
 }
 
+// A pending request id is exactly what the generator mints:
+// "_" plus 43 base64url characters (256 bits). A short or
+// predictable id ("x", "_req1") in a rehydrated pending record
+// is malformed, never a match for an unsolicited response.
 priv fn saml_request_id_error(request_id: str) -> str {
-    if request_id.len() < 8 || request_id.len() > 128 {
-        return "request id length is out of range"
+    if request_id.len() != 44 || request_id.byte(0) != 95 {
+        return "request id is not in generated form"
     }
-    let first = request_id.byte(0)
-    let first_ok = (first >= 65 && first <= 90)
-        || (first >= 97 && first <= 122) || first == 95
-    if !first_ok { return "request id must start with a letter or underscore" }
     let i: u64 = 1
     loop {
         if i >= request_id.len() { break }
         let b = request_id.byte(i)
         let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-            || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+            || (b >= 48 && b <= 57) || b == 95 || b == 45
         if !ok { return "request id contains a refused character" }
         i = i + 1
     }
@@ -909,6 +1084,9 @@ pub fn saml_authn_request_xml(sp: SamlSpConfig, idp: SamlIdpConfig, request_id: 
 pub fn saml_authn_request_xml_with_options(sp: SamlSpConfig, idp: SamlIdpConfig, request_id: str, now: i64, force_authn: bool, is_passive: bool, allow_create: bool, authn_context_class_ref: str) -> Result<str, str> {
     let e = saml_config_error(sp, idp)
     if !e.is_empty() { return .Err(e) }
+    if force_authn && is_passive {
+        return .Err("saml: ForceAuthn and IsPassive must not both be set")
+    }
     e = saml_request_id_error(request_id)
     if !e.is_empty() { return .Err(e) }
     e = now_error(now)
@@ -938,6 +1116,99 @@ pub fn saml_authn_request_xml_with_options(sp: SamlSpConfig, idp: SamlIdpConfig,
 // HTML form for the HTTP-POST binding. RelayState is capped at 80
 // bytes by the bindings specification and must be an opaque value
 // the caller generated, never a URL taken from the request.
+// RelayState is an opaque server-generated token, never a
+// URL: an absolute or scheme-relative value is the classic
+// post-login open redirect if a caller ever navigates to it.
+priv fn relay_state_error(relay_state: str) -> str {
+    if relay_state.len() > 80 {
+        return "relay state is malformed"
+    }
+    // Opaque-token charset only. A denylist of URL spellings
+    // misses the smuggled forms a navigating caller would still
+    // honour: leading space before //host or javascript:,
+    // percent-encoded separators (/%2fhost), fragments, query
+    // strings, and parameter separators. What remains is a
+    // token: unreserved characters plus base64/base64url marks,
+    // with no // anywhere so it cannot turn protocol-relative.
+    if relay_state.contains("//") {
+        return "relay state must be opaque, not a url"
+    }
+    // A leading "/" or "." (or a "/." segment) is a URL path /
+    // traversal shape ("/admin", "../admin", "."); an opaque
+    // token minted here is base64url and never starts that way.
+    if relay_state.starts_with("/") || relay_state.starts_with(".")
+        || relay_state.contains("/.") {
+        return "relay state must be opaque, not a url path"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= relay_state.len() { break }
+        let b = relay_state.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45 || b == 46 || b == 95 || b == 126
+            || b == 43 || b == 47 || b == 61
+        if !ok {
+            return "relay state must be an opaque token"
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn saml_relay_state_from_entropy(entropy: Vec<u8>) -> Result<str, str> {
+    let e = entropy_error(entropy, 32)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(b64url_encode(bytes_slice(entropy, 0, 32)))
+}
+
+priv fn hex_lower_encode(bs: Vec<u8>) -> str {
+    let digits = "0123456789abcdef"
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= bs.len() { break }
+        buf.push_byte(digits.byte((bs[i] >> 4).to_u64()))
+        buf.push_byte(digits.byte((bs[i] & 15).to_u64()))
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn sha256_hex(data: str) -> str {
+    let digest = std.crypto.sha256(bytes_of(data))
+    let out = Vec.new<u8>()
+    for b in digest { out.push(b) }
+    hex_lower_encode(out)
+}
+
+// The pending record binds to the browser session that started
+// the flow by hash, never by the raw session id: consume the
+// pending record by this hash (atomically, exactly once) and
+// present the same hash at verify time. A response presented
+// from another browser session matches no pending record and
+// burns none.
+pub fn saml_browser_session_hash(session_id: str) -> Result<str, str> {
+    if session_id.len() < 16 || session_id.len() > 512
+        || has_control(session_id) {
+        return .Err("browser session id is malformed")
+    }
+    .Ok(sha256_hex(session_id))
+}
+
+priv fn session_hash_error(hash: str) -> str {
+    if hash.len() != 64 { return "browser session hash is malformed" }
+    let i: u64 = 0
+    loop {
+        if i >= hash.len() { break }
+        let b = hash.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return "browser session hash is malformed" }
+        i = i + 1
+    }
+    ""
+}
+
 pub fn saml_post_form_html(action_url: str, field_name: str, xml: str, relay_state: str) -> Result<str, str> {
     let e = secure_url_error(action_url, true)
     if !e.is_empty() { return .Err("form action: ${e}") }
@@ -947,9 +1218,8 @@ pub fn saml_post_form_html(action_url: str, field_name: str, xml: str, relay_sta
     if xml.is_empty() || xml.len() > 262144 {
         return .Err("xml size is out of range")
     }
-    if relay_state.len() > 80 || has_control(relay_state) {
-        return .Err("relay state is malformed")
-    }
+    let relay_e = relay_state_error(relay_state)
+    if !relay_e.is_empty() { return .Err(relay_e) }
     let html = "<form id=\"saml-post\" method=\"post\" action=\"${xml_escape(action_url)}\"><input type=\"hidden\" name=\"${field_name}\" value=\"${b64_encode(bytes_of(xml))}\"/>"
     if !relay_state.is_empty() {
         html.push("<input type=\"hidden\" name=\"RelayState\" value=\"${xml_escape(relay_state)}\"/>")
@@ -960,25 +1230,46 @@ pub fn saml_post_form_html(action_url: str, field_name: str, xml: str, relay_sta
 
 pub struct SamlAuthnRequest {
     pub tenant_id: str
+    pub idp_entity_id: str
+    pub sp_entity_id: str
+    pub acs_url: str
     pub id: str
     pub xml: str
     pub post_form_html: str
     pub relay_state: str
+    pub browser_session_hash: str
+    pub force_authn: bool
+    pub created_at: i64
     pub expires_at: i64
 }
 
 pub struct SamlPendingRequest {
     pub tenant_id: str
+    // Flow binding: a pending record minted for one IdP/SP/ACS
+    // must not verify a response presented to another, even
+    // inside one tenant with a colliding InResponseTo.
+    pub idp_entity_id: str
+    pub sp_entity_id: str
+    pub acs_url: str
     pub request_id: str
     pub relay_state: str
+    // SHA-256 hex of the pre-login browser session id; the
+    // consume key. See saml_browser_session_hash.
+    pub browser_session_hash: str
+    pub force_authn: bool
+    pub created_at: i64
     pub expires_at: i64
 }
 
 // Begins SP-initiated SSO. Store the pending request server-side
 // bound to the browser session, serve post_form_html, and match
 // the response against the pending record exactly once.
-pub fn saml_begin_authn_request(sp: SamlSpConfig, idp: SamlIdpConfig, entropy: Vec<u8>, now: i64, ttl_seconds: i64, relay_state: str, force_authn: bool, is_passive: bool) -> Result<SamlAuthnRequest, str> {
-    let e = ttl_error(ttl_seconds, 60, 3600)
+pub fn saml_begin_authn_request(sp: SamlSpConfig, idp: SamlIdpConfig, entropy: Vec<u8>, now: i64, ttl_seconds: i64, relay_state: str, browser_session_hash: str, force_authn: bool, is_passive: bool) -> Result<SamlAuthnRequest, str> {
+    // A browser flow needs minutes, not an hour: the pending
+    // window is the InResponseTo acceptance window.
+    let e = ttl_error(ttl_seconds, 60, 900)
+    if !e.is_empty() { return .Err(e) }
+    e = session_hash_error(browser_session_hash)
     if !e.is_empty() { return .Err(e) }
     let id_r = saml_request_id_from_entropy(entropy)
     let id = match id_r {
@@ -997,10 +1288,16 @@ pub fn saml_begin_authn_request(sp: SamlSpConfig, idp: SamlIdpConfig, entropy: V
     }
     .Ok(SamlAuthnRequest {
         tenant_id: sp.tenant_id.clone(),
+        idp_entity_id: idp.entity_id.clone(),
+        sp_entity_id: sp.entity_id.clone(),
+        acs_url: sp.acs_url.clone(),
         id: id.clone(),
         xml: xml,
         post_form_html: form,
         relay_state: relay_state.clone(),
+        browser_session_hash: browser_session_hash.clone(),
+        force_authn: force_authn,
+        created_at: now,
         expires_at: now + ttl_seconds,
     })
 }
@@ -1008,18 +1305,126 @@ pub fn saml_begin_authn_request(sp: SamlSpConfig, idp: SamlIdpConfig, entropy: V
 pub fn saml_pending_from_request(request: SamlAuthnRequest) -> SamlPendingRequest {
     SamlPendingRequest {
         tenant_id: request.tenant_id.clone(),
+        idp_entity_id: request.idp_entity_id.clone(),
+        sp_entity_id: request.sp_entity_id.clone(),
+        acs_url: request.acs_url.clone(),
         request_id: request.id.clone(),
         relay_state: request.relay_state.clone(),
+        browser_session_hash: request.browser_session_hash.clone(),
+        force_authn: request.force_authn,
+        created_at: request.created_at,
         expires_at: request.expires_at,
     }
 }
 
-pub fn saml_begin_authn_request_random(sp: SamlSpConfig, idp: SamlIdpConfig, now: i64, ttl_seconds: i64, relay_state: str, force_authn: bool, is_passive: bool) -> Result<SamlAuthnRequest, str> needs { std.sys.Random } fails { std.os.Errno } {
+pub fn saml_begin_authn_request_random(sp: SamlSpConfig, idp: SamlIdpConfig, now: i64, ttl_seconds: i64, relay_state: str, browser_session_hash: str, force_authn: bool, is_passive: bool) -> Result<SamlAuthnRequest, str> needs { std.sys.Random } fails { std.os.Errno } {
     let entropy = std.sys.Random.bytes(32)?
-    saml_begin_authn_request(sp, idp, entropy, now, ttl_seconds, relay_state, force_authn, is_passive)
+    saml_begin_authn_request(sp, idp, entropy, now, ttl_seconds, relay_state, browser_session_hash, force_authn, is_passive)
 }
 
 // ---------- SAML response structure ----------
+
+// Every invariant a pending record must satisfy, re-checked at
+// the verify door and at store rehydration without exception:
+// the record comes from caller storage that can be corrupted or
+// tampered with, so a hand-built or damaged record (empty or
+// predictable request id, hour-long or inverted TTL, unbound
+// session) is malformed, never a wildcard.
+priv fn saml_pending_error(pending: SamlPendingRequest) -> str {
+    let e = tenant_id_error(pending.tenant_id)
+    if !e.is_empty() { return "pending saml request: ${e}" }
+    e = entity_id_error(pending.idp_entity_id)
+    if !e.is_empty() { return "pending saml request idp: ${e}" }
+    e = entity_id_error(pending.sp_entity_id)
+    if !e.is_empty() { return "pending saml request sp: ${e}" }
+    e = secure_url_error(pending.acs_url, false)
+    if !e.is_empty() { return "pending saml request acs: ${e}" }
+    e = saml_request_id_error(pending.request_id)
+    if !e.is_empty() { return "pending saml request: ${e}" }
+    if !relay_state_error(pending.relay_state).is_empty() {
+        return "pending saml request relay state is malformed"
+    }
+    e = session_hash_error(pending.browser_session_hash)
+    if !e.is_empty() { return "pending saml request: ${e}" }
+    let ttl = pending.expires_at - pending.created_at
+    if ttl < 60 || ttl > 900 {
+        return "pending saml request lifetime is out of range"
+    }
+    ""
+}
+
+// Versioned store form for the pending record. Fields are
+// validated tokens/URLs with no newline or control characters,
+// so one field per line is unambiguous; from_store refuses an
+// unknown version, a missing or extra field, and any value
+// outside the pending invariants, and re-checks the window
+// against now. Store it keyed by browser_session_hash and
+// consume it atomically (delete-and-return) before verify.
+pub fn saml_pending_to_store(pending: SamlPendingRequest) -> Result<str, str> {
+    let e = saml_pending_error(pending)
+    if !e.is_empty() { return .Err(e) }
+    let force = if pending.force_authn { "1" } else { "0" }
+    .Ok("saml-pending-v1\n${pending.tenant_id}\n${pending.idp_entity_id}\n${pending.sp_entity_id}\n${pending.acs_url}\n${pending.request_id}\n${pending.relay_state}\n${pending.browser_session_hash}\n${force}\n${pending.created_at}\n${pending.expires_at}")
+}
+
+priv fn store_i64(s: str) -> Result<i64, str> {
+    if s.is_empty() || s.len() > 12 {
+        return .Err("pending store field is malformed")
+    }
+    let value: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .Err("pending store field is malformed")
+        }
+        value = value * 10 + (b - 48).to_i64()
+        i = i + 1
+    }
+    .Ok(value)
+}
+
+pub fn saml_pending_from_store(stored: str, now: i64) -> Result<SamlPendingRequest, str> {
+    if stored.len() > 4096 {
+        return .Err("pending store record is too large")
+    }
+    let fields = stored.split("\n")
+    if fields.len() != 11 || fields[0] != "saml-pending-v1" {
+        return .Err("pending store record version or shape is refused")
+    }
+    if fields[8] != "0" && fields[8] != "1" {
+        return .Err("pending store field is malformed")
+    }
+    let created_r = store_i64(fields[9])
+    let created_at = match created_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    let expires_r = store_i64(fields[10])
+    let expires_at = match expires_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    let pending = SamlPendingRequest {
+        tenant_id: fields[1].clone(),
+        idp_entity_id: fields[2].clone(),
+        sp_entity_id: fields[3].clone(),
+        acs_url: fields[4].clone(),
+        request_id: fields[5].clone(),
+        relay_state: fields[6].clone(),
+        browser_session_hash: fields[7].clone(),
+        force_authn: fields[8] == "1",
+        created_at: created_at,
+        expires_at: expires_at,
+    }
+    let e = saml_pending_error(pending)
+    if !e.is_empty() { return .Err(e) }
+    e = now_error(now)
+    if !e.is_empty() { return .Err(e) }
+    if now < pending.created_at || now >= pending.expires_at {
+        return .Err("pending saml request is outside its window")
+    }
+    .Ok(pending)
+}
 
 // One ds:Signature element as found in a response: where it sits
 // ("response" or "assertion") and the algorithm and reference
@@ -1034,6 +1439,8 @@ pub struct SamlSignatureInfo {
     pub transforms: Vec<str>
     pub digest_value_present: bool
     pub signature_value_present: bool
+    pub digest_value_len: u64
+    pub signature_value_len: u64
 }
 
 pub struct SamlAttribute {
@@ -1044,19 +1451,30 @@ pub struct SamlAttribute {
 pub struct SamlResponse {
     pub id: str
     pub issue_instant: i64
-    pub destination: str
-    pub in_response_to: str
+    // Option fields: absent (.None) is a different fact from
+    // present-but-empty (.Some("")), and the profile checks
+    // treat them differently; neither is flattened to "".
+    pub destination: Option<str>
+    pub in_response_to: Option<str>
     pub issuer: str
     pub status_code: str
-    pub sub_status_code: str
+    pub sub_status_code: Option<str>
     pub assertion_id: str
     pub assertion_issue_instant: i64
     pub assertion_issuer: str
     pub name_id: str
-    pub name_id_format: str
-    pub session_index: str
+    pub name_id_format: Option<str>
+    // Qualifiers are part of the identity key
+    // (issuer, format, name_qualifier, name_id); they are
+    // exposed, never silently dropped.
+    pub name_qualifier: Option<str>
+    pub sp_name_qualifier: Option<str>
+    pub sp_provided_id: Option<str>
+    pub session_index: Option<str>
+    pub session_not_on_or_after: Option<i64>
+    pub subject_address: Option<str>
     pub authn_instant: i64
-    pub authn_context_class_ref: str
+    pub authn_context_class_ref: Option<str>
     pub conditions_not_before: i64
     pub conditions_not_on_or_after: i64
     pub audiences: Vec<str>
@@ -1065,13 +1483,54 @@ pub struct SamlResponse {
     // flattened view kept for inspection.
     pub audience_restrictions: Vec<Vec<str>>
     pub recipient: str
-    pub subject_not_before: i64
+    pub subject_not_before: Option<i64>
     pub subject_not_on_or_after: i64
-    pub subject_in_response_to: str
+    pub subject_in_response_to: Option<str>
     pub attributes: Vec<SamlAttribute>
     pub response_signature_present: bool
     pub assertion_signature_present: bool
     pub signatures: Vec<SamlSignatureInfo>
+}
+
+// Identity leaves (Issuer, NameID, AuthnContextClassRef) are
+// not trimmed: " alice " and "alice" must not collapse into
+// one identity, so edge whitespace is refused outright.
+priv fn saml_leaf_text_strict(parent: XmlNode, local_name: str, required: bool) -> Result<str, str> {
+    let r = saml_leaf_text(parent, local_name, required)
+    let value = match r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let node_r = xml_one_child(parent, local_name, false)
+    let found = match node_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if !(found is .None) {
+        let node = found ?? parent
+        if node.text != value {
+            return .Err("saml: ${local_name} holds edge whitespace")
+        }
+        if has_control(value) || has_identity_format_char(value) {
+            return .Err("saml: ${local_name} holds a control character")
+        }
+    }
+    .Ok(value)
+}
+
+// An Issuer in a non-entity NameID format is a different kind
+// of identifier than the pinned entityID it is compared with.
+priv fn saml_issuer_format_error(parent: XmlNode) -> str {
+    let node_r = xml_one_child(parent, "Issuer", false)
+    let found = match node_r { .Ok(v) => v, .Err(m) => return m }
+    if found is .None { return "" }
+    let node = found ?? parent
+    let format = xml_opt_attr(node, "Format")
+    if !format.is_empty()
+        && format != "urn:oasis:names:tc:SAML:2.0:nameid-format:entity" {
+        return "saml: Issuer Format is not the entity format"
+    }
+    if !xml_opt_attr(node, "NameQualifier").is_empty()
+        || !xml_opt_attr(node, "SPNameQualifier").is_empty()
+        || !xml_opt_attr(node, "SPProvidedID").is_empty() {
+        return "saml: Issuer qualifier attributes are refused"
+    }
+    saml_attr_error(node,
+        ["Format", "NameQualifier", "SPNameQualifier", "SPProvidedID"])
 }
 
 priv fn saml_leaf_text(parent: XmlNode, local_name: str, required: bool) -> Result<str, str> {
@@ -1099,6 +1558,14 @@ priv fn xml_strip_ws(s: str) -> str {
         i = i + 1
     }
     buf.to_str() ?? ""
+}
+
+priv fn b64_decoded_len(text: str) -> u64 {
+    let decoded = b64_decode(xml_strip_ws(text))
+    match decoded {
+        .Ok(v) => v.len(),
+        .Err(_) => 0,
+    }
 }
 
 priv fn b64_value_present(text: str) -> bool {
@@ -1139,10 +1606,40 @@ priv fn saml_children_error(node: XmlNode, allowed: Vec<str>, what: str) -> str 
             SAML_ASSERTION_NS.clone()
         }
         if child.namespace_uri != expected {
-            return "saml: ${child.local_name} on ${what} is not in the expected namespace"
+            return "saml: child element on ${what} is not in the expected namespace"
         }
         if !allowed.contains(child.local_name) {
-            return "saml: unexpected ${child.local_name} element on ${what}"
+            return "saml: unexpected element on ${what}"
+        }
+        i = i + 1
+    }
+    ""
+}
+
+// Element-only content models (Response, Conditions,
+// SignedInfo, ...) carry no character data. Non-whitespace text
+// there is schema-invalid and reads differently in processors
+// that surface it; pretty-printing whitespace stays legal.
+priv fn saml_container_text_error(node: XmlNode, what: str) -> str {
+    if !xml_trim(node.text).is_empty() {
+        return "saml: ${what} holds unexpected text"
+    }
+    ""
+}
+
+// Attribute allowlist for core SAML elements: an unknown
+// attribute (un-namespaced extension or a second spelling of a
+// checked field) is a parser differential, refused like unknown
+// child elements. Namespace declarations stay legal anywhere.
+priv fn saml_attr_error(node: XmlNode, allowed: Vec<str>) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= node.attr_keys.len() { break }
+        let key = node.attr_keys[i]
+        if key != "xmlns" && !key.starts_with("xmlns:")
+            && !key.starts_with("xml:")
+            && !allowed.contains(key) {
+            return "saml: unexpected attribute on ${node.local_name}"
         }
         i = i + 1
     }
@@ -1150,10 +1647,93 @@ priv fn saml_children_error(node: XmlNode, allowed: Vec<str>, what: str) -> str 
 }
 
 priv fn saml_collect_ids(node: XmlNode, mut ids: Vec<str>) -> str {
-    let id = xml_opt_attr(node, "ID")
-    if !id.is_empty() {
+    // Shadow identifiers (xml:id, x:ID) are refused: another
+    // processor resolving #fragment by xml:id would name a
+    // different element than the ID checked here.
+    let ai: u64 = 0
+    loop {
+        if ai >= node.attr_keys.len() { break }
+        let key = node.attr_keys[ai]
+        if key != "ID" && xml_local_name(key) == "ID" {
+            return "saml: namespaced ID attribute is refused"
+        }
+        // Expanded {XML_NS}id under any prefix spelling.
+        if node.attr_namespaces[ai] == XML_NS
+            && xml_local_name(key) == "id" {
+            return "saml: xml:id attribute is refused"
+        }
+        // xml:base rebases fragment references: a downstream
+        // resolver could read Reference URI="#id" against an
+        // attacker-chosen base document instead of this one.
+        if node.attr_namespaces[ai] == XML_NS
+            && xml_local_name(key) == "base" {
+            return "saml: xml:base attribute is refused"
+        }
+        // xml:lang / xml:space are the only XML-namespace
+        // attributes a SAML document may carry (IdPs put
+        // xml:lang on Response; the production verifier's
+        // exclusive c14n inherits it at the apex). Their values
+        // are bounded here; any other xml:* is refused typed,
+        // never inherited blindly.
+        if node.attr_namespaces[ai] == XML_NS {
+            let local = xml_local_name(key)
+            let value = node.attr_values[ai]
+            if local == "lang" {
+                if value.is_empty() || value.len() > 35
+                    || value.starts_with("-") || value.ends_with("-") {
+                    return "saml: xml:lang value is malformed"
+                }
+                let li: u64 = 0
+                loop {
+                    if li >= value.len() { break }
+                    let lb = value.byte(li)
+                    let lok = (lb >= 65 && lb <= 90)
+                        || (lb >= 97 && lb <= 122)
+                        || (lb >= 48 && lb <= 57) || lb == 45
+                    if !lok {
+                        return "saml: xml:lang value is malformed"
+                    }
+                    li = li + 1
+                }
+            } else if local == "space" {
+                if value != "default" && value != "preserve" {
+                    return "saml: xml:space value is malformed"
+                }
+            } else if local != "id" && local != "base" {
+                return "saml: unsupported_xml_attribute"
+            }
+        }
+        // A namespaced shadow of a security attribute
+        // (p:Destination beside Destination) is refused: a
+        // local-name reader downstream must not see two values
+        // for the field checked here. xmlns declarations and
+        // xsi:type/xsi:nil (local type/nil) are not in the list.
+        let shadow_names: Vec<str> = ["Version", "IssueInstant",
+            "Destination", "InResponseTo", "Recipient", "NotBefore",
+            "NotOnOrAfter", "Method", "Format", "Name", "NameFormat",
+            "FriendlyName", "SessionIndex", "SessionNotOnOrAfter",
+            "AuthnInstant", "Value",
+            "Algorithm", "URI", "Type", "NameQualifier",
+            "SPNameQualifier", "Address"]
+        if !node.attr_namespaces[ai].is_empty()
+            && node.attr_namespaces[ai] != XMLNS_NS
+            && shadow_names.contains(xml_local_name(key)) {
+            return "saml: namespaced shadow attribute is refused"
+        }
+        ai = ai + 1
+    }
+    let id_found = xml_attr(node, "ID")
+    if !(id_found is .None) {
+        let id = id_found ?? ""
+        // Empty/short/oversized/non-NCName IDs make the
+        // Reference check ("#" + id) and any replay key
+        // meaningless; xs:ID is an NCName of bounded length.
+        if id.is_empty() || id.len() > 128
+            || !xml_ncname_error(id).is_empty() {
+            return "saml: element ID is malformed"
+        }
         if ids.contains(id) {
-            return "saml: duplicate element ID ${id}"
+            return "saml: duplicate element ID"
         }
         ids.push(id)
     }
@@ -1167,16 +1747,92 @@ priv fn saml_collect_ids(node: XmlNode, mut ids: Vec<str>) -> str {
     ""
 }
 
+// Signature wrapping by position: an Assertion, EncryptedAssertion,
+// or Signature anywhere except its one schema position (direct
+// child of Response, resp. Response/Assertion) is refused, so a
+// second assertion nested in StatusMessage or ds:KeyInfo cannot
+// be the one a //Assertion reader downstream consumes.
+priv fn saml_wrapping_error(node: XmlNode, parent_local: str) -> str {
+    if (node.local_name == "Assertion"
+            || node.local_name == "EncryptedAssertion")
+        && parent_local != "Response" {
+        return "saml: nested assertion element is refused"
+    }
+    if node.local_name == "Signature"
+        && parent_local != "Response" && parent_local != "Assertion" {
+        return "saml: nested Signature element is refused"
+    }
+    // Encrypted identity/attributes are a non-goal at any
+    // position: silently dropping them would let a caller read
+    // absence as a permissive default.
+    if node.local_name == "EncryptedID" {
+        return "saml: unsupported_encrypted_id"
+    }
+    if node.local_name == "EncryptedAttribute" {
+        return "saml: unsupported_encrypted_attribute"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= node.children.len() { break }
+        let e = saml_wrapping_error(node.children[i], node.local_name)
+        if !e.is_empty() { return e }
+        i = i + 1
+    }
+    ""
+}
+
+// Children must appear in schema sequence order; a reordered
+// message parses differently in schema-validating processors.
+priv fn saml_order_error(node: XmlNode, sequence: Vec<str>, what: str) -> str {
+    let last_rank: i64 = -1
+    let i: u64 = 0
+    loop {
+        if i >= node.children.len() { break }
+        let rank: i64 = -1
+        let j: u64 = 0
+        loop {
+            if j >= sequence.len() { break }
+            if sequence[j] == node.children[i].local_name
+                || sequence[j].contains("|${node.children[i].local_name}|")
+                || sequence[j].starts_with("${node.children[i].local_name}|")
+                || sequence[j].ends_with("|${node.children[i].local_name}") {
+                rank = j.to_i64()
+            }
+            j = j + 1
+        }
+        if rank >= 0 {
+            if rank < last_rank {
+                return "saml: element on ${what} is out of order"
+            }
+            last_rank = rank
+        }
+        i = i + 1
+    }
+    ""
+}
+
 priv fn saml_dsig_subtree_error(node: XmlNode) -> str {
     let i: u64 = 0
     loop {
         if i >= node.children.len() { break }
         let child = node.children[i]
         if child.namespace_uri != XMLDSIG_NS {
-            return "saml: ${child.local_name} is not in the XML Signature namespace"
+            return "saml: signature child is not in the XML Signature namespace"
         }
         let e = saml_dsig_subtree_error(child)
         if !e.is_empty() { return e }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn saml_dsig_children_error(node: XmlNode, allowed: Vec<str>, what: str) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= node.children.len() { break }
+        if !allowed.contains(node.children[i].local_name) {
+            return "saml: unexpected element on ${what}"
+        }
         i = i + 1
     }
     ""
@@ -1195,12 +1851,82 @@ priv fn saml_signatures_of(parent: XmlNode, scope: str) -> Result<Vec<SamlSignat
     }
     let sig_ns_e = saml_dsig_subtree_error(sig)
     if !sig_ns_e.is_empty() { return .Err(sig_ns_e) }
+    let sig_children_e = saml_dsig_children_error(sig,
+        ["SignedInfo", "SignatureValue", "KeyInfo"], "Signature")
+    if !sig_children_e.is_empty() { return .Err(sig_children_e) }
+    let sig_order_e = saml_order_error(sig,
+        ["SignedInfo", "SignatureValue", "KeyInfo"], "Signature")
+    if !sig_order_e.is_empty() { return .Err(sig_order_e) }
+    if xml_children_named(sig, "KeyInfo").len() > 1 {
+        return .Err("saml: more than one KeyInfo on the Signature")
+    }
+    let sig_text_e = saml_container_text_error(sig, "Signature")
+    if !sig_text_e.is_empty() { return .Err(sig_text_e) }
+    let key_info_r = xml_one_child(sig, "KeyInfo", false)
+    let key_info_found = match key_info_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !(key_info_found is .None) {
+        let key_info = key_info_found ?? sig
+        // RetrievalMethod names an external key location a
+        // naive verifier would fetch; the pinned-key production
+        // verifier never needs it, so it is refused by shape.
+        let key_info_e = saml_dsig_children_error(key_info,
+            ["KeyName", "KeyValue", "X509Data", "PGPData",
+             "SPKIData", "MgmtData"], "KeyInfo")
+        if !key_info_e.is_empty() { return .Err(key_info_e) }
+        let key_info_text_e = saml_container_text_error(
+            key_info, "KeyInfo")
+        if !key_info_text_e.is_empty() {
+            return .Err(key_info_text_e)
+        }
+        // X509Data shape: only the schema children, and a
+        // certificate leaf must be strict base64 text. The cert
+        // itself is never trusted here (pinned key lives in the
+        // production verifier); garbage that another processor
+        // might decode differently is refused by shape.
+        let x509_nodes = xml_children_named(key_info, "X509Data")
+        let xi: u64 = 0
+        loop {
+            if xi >= x509_nodes.len() { break }
+            let x509_e = saml_dsig_children_error(x509_nodes[xi],
+                ["X509IssuerSerial", "X509SKI", "X509SubjectName",
+                 "X509Certificate", "X509CRL"], "X509Data")
+            if !x509_e.is_empty() { return .Err(x509_e) }
+            let cert_nodes = xml_children_named(
+                x509_nodes[xi], "X509Certificate")
+            let cj: u64 = 0
+            loop {
+                if cj >= cert_nodes.len() { break }
+                if !cert_nodes[cj].children.is_empty()
+                    || !b64_value_present(cert_nodes[cj].text) {
+                    return .Err("saml: X509Certificate is not base64 text")
+                }
+                cj = cj + 1
+            }
+            xi = xi + 1
+        }
+    }
     let signed_info_r = xml_one_child(sig, "SignedInfo", true)
     let signed_info_found = match signed_info_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
     let signed_info = signed_info_found ?? sig
+    let signed_info_text_e = saml_container_text_error(
+        signed_info, "SignedInfo")
+    if !signed_info_text_e.is_empty() {
+        return .Err(signed_info_text_e)
+    }
+    // SignedInfo is exactly Canon, Method, Reference in schema
+    // order; extra children are a differential, not decoration.
+    if signed_info.children.len() != 3
+        || signed_info.children[0].local_name != "CanonicalizationMethod"
+        || signed_info.children[1].local_name != "SignatureMethod"
+        || signed_info.children[2].local_name != "Reference" {
+        return .Err("saml: SignedInfo shape is refused")
+    }
     let canon_r = xml_one_child(signed_info, "CanonicalizationMethod", true)
     let canon_found = match canon_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let canon_node = canon_found ?? signed_info
@@ -1216,6 +1942,23 @@ priv fn saml_signatures_of(parent: XmlNode, scope: str) -> Result<Vec<SamlSignat
         return .Err("saml: SignedInfo must hold exactly one Reference")
     }
     let reference = ref_nodes[0]
+    if !(xml_attr(reference, "Type") is .None) {
+        return .Err("saml: Reference Type attribute is refused")
+    }
+    let ref_children_e = saml_dsig_children_error(reference,
+        ["Transforms", "DigestMethod", "DigestValue"], "Reference")
+    if !ref_children_e.is_empty() { return .Err(ref_children_e) }
+    let ref_order_e = saml_order_error(reference,
+        ["Transforms", "DigestMethod", "DigestValue"], "Reference")
+    if !ref_order_e.is_empty() { return .Err(ref_order_e) }
+    let ref_text_e = saml_container_text_error(reference, "Reference")
+    if !ref_text_e.is_empty() { return .Err(ref_text_e) }
+    if !canon_node.children.is_empty()
+        || !method_node.children.is_empty()
+        || !xml_trim(canon_node.text).is_empty()
+        || !xml_trim(method_node.text).is_empty() {
+        return .Err("saml: algorithm element must hold no elements")
+    }
     let transforms = Vec.new<str>()
     let transforms_r = xml_one_child(reference, "Transforms", false)
     let transforms_found = match transforms_r {
@@ -1224,10 +1967,22 @@ priv fn saml_signatures_of(parent: XmlNode, scope: str) -> Result<Vec<SamlSignat
     }
     if !(transforms_found is .None) {
         let transforms_node = transforms_found ?? reference
+        let transforms_text_e = saml_container_text_error(
+            transforms_node, "Transforms")
+        if !transforms_text_e.is_empty() {
+            return .Err(transforms_text_e)
+        }
+        let transforms_e = saml_dsig_children_error(
+            transforms_node, ["Transform"], "Transforms")
+        if !transforms_e.is_empty() { return .Err(transforms_e) }
         let transform_nodes = xml_children_named(transforms_node, "Transform")
         let ti: u64 = 0
         loop {
             if ti >= transform_nodes.len() { break }
+            if !transform_nodes[ti].children.is_empty()
+                || !xml_trim(transform_nodes[ti].text).is_empty() {
+                return .Err("saml: Transform must hold no elements")
+            }
             let alg_r = xml_req_attr(transform_nodes[ti], "Algorithm")
             let alg = match alg_r { .Ok(v) => v, .Err(m) => return .Err(m) }
             transforms.push(alg)
@@ -1240,6 +1995,10 @@ priv fn saml_signatures_of(parent: XmlNode, scope: str) -> Result<Vec<SamlSignat
         .Err(m) => return .Err(m),
     }
     let digest_method_node = digest_method_found ?? reference
+    if !digest_method_node.children.is_empty()
+        || !xml_trim(digest_method_node.text).is_empty() {
+        return .Err("saml: DigestMethod must hold no elements")
+    }
     let digest_alg_r = xml_req_attr(digest_method_node, "Algorithm")
     let digest_alg = match digest_alg_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let digest_value_r = saml_leaf_text(reference, "DigestValue", true)
@@ -1261,6 +2020,8 @@ priv fn saml_signatures_of(parent: XmlNode, scope: str) -> Result<Vec<SamlSignat
         transforms: transforms,
         digest_value_present: b64_value_present(digest_value),
         signature_value_present: b64_value_present(signature_value),
+        digest_value_len: b64_decoded_len(digest_value),
+        signature_value_len: b64_decoded_len(signature_value),
     })
     .Ok(out)
 }
@@ -1283,6 +2044,18 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         ["Issuer", "Signature", "Status", "Assertion", "EncryptedAssertion"],
         "Response")
     if !root_children_e.is_empty() { return .Err(root_children_e) }
+    let wrapping_e = saml_wrapping_error(root, "")
+    if !wrapping_e.is_empty() { return .Err(wrapping_e) }
+    let root_order_e = saml_order_error(root,
+        ["Issuer", "Signature", "Status", "Assertion",
+         "EncryptedAssertion"], "Response")
+    if !root_order_e.is_empty() { return .Err(root_order_e) }
+    let root_text_e = saml_container_text_error(root, "Response")
+    if !root_text_e.is_empty() { return .Err(root_text_e) }
+    let root_attr_e = saml_attr_error(root,
+        ["ID", "Version", "IssueInstant", "Destination", "Consent",
+         "InResponseTo"])
+    if !root_attr_e.is_empty() { return .Err(root_attr_e) }
     let all_ids = Vec.new<str>()
     let dup_id_e = saml_collect_ids(root, mut all_ids)
     if !dup_id_e.is_empty() { return .Err(dup_id_e) }
@@ -1292,31 +2065,70 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let id = match id_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let issue_r = xml_time_attr(root, "IssueInstant", true)
     let issue_instant = match issue_r { .Ok(v) => v, .Err(m) => return .Err(m) }
-    let issuer_r = saml_leaf_text(root, "Issuer", true)
+    let issuer_r = saml_leaf_text_strict(root, "Issuer", true)
     let issuer = match issuer_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     if issuer.is_empty() { return .Err("saml: response Issuer is empty") }
+    let issuer_format_e = saml_issuer_format_error(root)
+    if !issuer_format_e.is_empty() { return .Err(issuer_format_e) }
     let status_r = xml_one_child(root, "Status", true)
     let status_found = match status_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let status = status_found ?? root
-    let status_e = saml_children_error(status, ["StatusCode"], "Status")
+    let status_e = saml_children_error(
+        status, ["StatusCode", "StatusMessage"], "Status")
     if !status_e.is_empty() { return .Err(status_e) }
     let code_r = xml_one_child(status, "StatusCode", true)
     let code_found = match code_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let code_node = code_found ?? status
+    let status_order_e = saml_order_error(
+        status, ["StatusCode", "StatusMessage"], "Status")
+    if !status_order_e.is_empty() { return .Err(status_order_e) }
+    let status_text_e = saml_container_text_error(status, "Status")
+    if !status_text_e.is_empty() { return .Err(status_text_e) }
+    let code_text_e = saml_container_text_error(
+        code_node, "StatusCode")
+    if !code_text_e.is_empty() { return .Err(code_text_e) }
     let code_e = saml_children_error(
-        code_node, ["StatusCode", "StatusMessage"], "StatusCode")
+        code_node, ["StatusCode"], "StatusCode")
     if !code_e.is_empty() { return .Err(code_e) }
     let status_code_r = xml_req_attr(code_node, "Value")
     let status_code = match status_code_r { .Ok(v) => v, .Err(m) => return .Err(m) }
-    let sub_status_code = ""
+    let message_r = xml_one_child(status, "StatusMessage", false)
+    let message_found = match message_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !(message_found is .None) {
+        let message_node = message_found ?? status
+        if !message_node.children.is_empty() {
+            return .Err("saml: StatusMessage must hold text only")
+        }
+    }
+    let sub_status_code: Option<str> = .None
     let sub_r = xml_one_child(code_node, "StatusCode", false)
     let sub_found = match sub_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     if !(sub_found is .None) {
         let sub_node = sub_found ?? code_node
-        sub_status_code = xml_opt_attr(sub_node, "Value")
+        // A present sub-status with a missing/empty Value (or a
+        // deeper nested StatusCode) must not read as clean
+        // Success here while another processor sees a failure.
+        if !sub_node.children.is_empty()
+            || !xml_trim(sub_node.text).is_empty() {
+            return .Err("saml: nested StatusCode shape is refused")
+        }
+        let sub_value = xml_opt_attr(sub_node, "Value")
+        if sub_value.is_empty() {
+            return .Err("saml: sub-status Value is absent")
+        }
+        let sub_attr_e = saml_attr_error(sub_node, ["Value"])
+        if !sub_attr_e.is_empty() { return .Err(sub_attr_e) }
+        sub_status_code = .Some(sub_value)
     }
+    let status_attr_e = saml_attr_error(status, [])
+    if !status_attr_e.is_empty() { return .Err(status_attr_e) }
+    let code_attr_e = saml_attr_error(code_node, ["Value"])
+    if !code_attr_e.is_empty() { return .Err(code_attr_e) }
     if !xml_children_named(root, "EncryptedAssertion").is_empty() {
-        return .Err("saml: encrypted assertions cannot be processed by this package")
+        return .Err("saml: unsupported_encrypted_assertion")
     }
     let assertion_r = xml_one_child(root, "Assertion", true)
     let assertion_found = match assertion_r { .Ok(v) => v, .Err(m) => return .Err(m) }
@@ -1327,6 +2139,16 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     if !assertion_children_e.is_empty() {
         return .Err(assertion_children_e)
     }
+    let assertion_order_e = saml_order_error(assertion,
+        ["Issuer", "Signature", "Subject", "Conditions",
+         "AuthnStatement|AttributeStatement"], "Assertion")
+    if !assertion_order_e.is_empty() { return .Err(assertion_order_e) }
+    let assertion_text_e = saml_container_text_error(
+        assertion, "Assertion")
+    if !assertion_text_e.is_empty() { return .Err(assertion_text_e) }
+    let assertion_attr_e = saml_attr_error(assertion,
+        ["ID", "Version", "IssueInstant"])
+    if !assertion_attr_e.is_empty() { return .Err(assertion_attr_e) }
     let assertion_issue_r = xml_time_attr(assertion, "IssueInstant", true)
     let assertion_issue_instant = match assertion_issue_r {
         .Ok(v) => v,
@@ -1338,7 +2160,7 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     }
     let assertion_id_r = xml_req_attr(assertion, "ID")
     let assertion_id = match assertion_id_r { .Ok(v) => v, .Err(m) => return .Err(m) }
-    let assertion_issuer_r = saml_leaf_text(assertion, "Issuer", true)
+    let assertion_issuer_r = saml_leaf_text_strict(assertion, "Issuer", true)
     let assertion_issuer = match assertion_issuer_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -1346,13 +2168,22 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     if assertion_issuer.is_empty() {
         return .Err("saml: assertion Issuer is empty")
     }
+    let assertion_issuer_format_e = saml_issuer_format_error(assertion)
+    if !assertion_issuer_format_e.is_empty() {
+        return .Err(assertion_issuer_format_e)
+    }
     let subject_r = xml_one_child(assertion, "Subject", true)
     let subject_found = match subject_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let subject = subject_found ?? assertion
     let subject_e = saml_children_error(
         subject, ["NameID", "SubjectConfirmation"], "Subject")
     if !subject_e.is_empty() { return .Err(subject_e) }
-    let name_id_r = saml_leaf_text(subject, "NameID", true)
+    let subject_order_e = saml_order_error(
+        subject, ["NameID", "SubjectConfirmation"], "Subject")
+    if !subject_order_e.is_empty() { return .Err(subject_order_e) }
+    let subject_text_e = saml_container_text_error(subject, "Subject")
+    if !subject_text_e.is_empty() { return .Err(subject_text_e) }
+    let name_id_r = saml_leaf_text_strict(subject, "NameID", true)
     let name_id = match name_id_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     if name_id.is_empty() || name_id.len() > 1024 {
         return .Err("saml: NameID is empty or too long")
@@ -1360,6 +2191,31 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let name_id_node_r = xml_one_child(subject, "NameID", true)
     let name_id_found = match name_id_node_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let name_id_node = name_id_found ?? subject
+    // A NameID qualified to another issuer is scoped to that
+    // party; keying it as this IdP's identity collides. The
+    // SP-side qualifiers are exposed for the identity key and
+    // checked against the SP entity at verify time.
+    let name_qualifier = xml_attr(name_id_node, "NameQualifier")
+    let sp_name_qualifier = xml_attr(name_id_node, "SPNameQualifier")
+    let sp_provided_id = xml_attr(name_id_node, "SPProvidedID")
+    let qualifiers = [name_qualifier.clone(),
+        sp_name_qualifier.clone(), sp_provided_id.clone()]
+    let qi: u64 = 0
+    loop {
+        if qi >= qualifiers.len() { break }
+        if !(qualifiers[qi] is .None) {
+            let q = qualifiers[qi] ?? ""
+            if q.is_empty() || q.len() > 512 || q != xml_trim(q)
+                || has_control(q) || has_identity_format_char(q) {
+                return .Err("saml: NameID qualifier is malformed")
+            }
+        }
+        qi = qi + 1
+    }
+    if !(name_qualifier is .None)
+        && (name_qualifier ?? "") != assertion_issuer {
+        return .Err("saml: NameID NameQualifier is not the assertion issuer")
+    }
     let confirmation_r = xml_one_child(subject, "SubjectConfirmation", true)
     let confirmation_found = match confirmation_r {
         .Ok(v) => v,
@@ -1369,6 +2225,16 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let confirmation_e = saml_children_error(
         confirmation, ["SubjectConfirmationData"], "SubjectConfirmation")
     if !confirmation_e.is_empty() { return .Err(confirmation_e) }
+    let subject_attr_e = saml_attr_error(subject, [])
+    if !subject_attr_e.is_empty() { return .Err(subject_attr_e) }
+    let name_id_attr_e = saml_attr_error(name_id_node,
+        ["Format", "NameQualifier", "SPNameQualifier", "SPProvidedID"])
+    if !name_id_attr_e.is_empty() { return .Err(name_id_attr_e) }
+    let confirmation_text_e = saml_container_text_error(
+        confirmation, "SubjectConfirmation")
+    if !confirmation_text_e.is_empty() {
+        return .Err(confirmation_text_e)
+    }
     let method = xml_opt_attr(confirmation, "Method")
     if method != "urn:oasis:names:tc:SAML:2.0:cm:bearer" {
         return .Err("saml: subject confirmation method must be bearer")
@@ -1376,6 +2242,27 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let scd_r = xml_one_child(confirmation, "SubjectConfirmationData", true)
     let scd_found = match scd_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let scd = scd_found ?? confirmation
+    let confirmation_attr_e = saml_attr_error(confirmation, ["Method"])
+    if !confirmation_attr_e.is_empty() {
+        return .Err(confirmation_attr_e)
+    }
+    let scd_attr_e = saml_attr_error(scd,
+        ["NotBefore", "NotOnOrAfter", "Recipient", "InResponseTo",
+         "Address"])
+    if !scd_attr_e.is_empty() { return .Err(scd_attr_e) }
+    if !scd.children.is_empty()
+        || !xml_trim(scd.text).is_empty() {
+        return .Err("saml: SubjectConfirmationData must hold no elements")
+    }
+    let subject_address = xml_attr(scd, "Address")
+    if !(subject_address is .None) {
+        let address = subject_address ?? ""
+        if address.is_empty() || address.len() > 64
+            || has_space_or_control(address)
+            || has_identity_format_char(address) {
+            return .Err("saml: SubjectConfirmationData Address is malformed")
+        }
+    }
     let recipient_r = xml_req_attr(scd, "Recipient")
     let recipient = match recipient_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let subject_noa_r = xml_time_attr(scd, "NotOnOrAfter", true)
@@ -1383,7 +2270,7 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let subject_nb_r = xml_time_attr(scd, "NotBefore", false)
+    let subject_nb_r = xml_time_attr_opt(scd, "NotBefore")
     let subject_not_before = match subject_nb_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -1391,6 +2278,14 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     let conditions_r = xml_one_child(assertion, "Conditions", true)
     let conditions_found = match conditions_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let conditions = conditions_found ?? assertion
+    let conditions_text_e = saml_container_text_error(
+        conditions, "Conditions")
+    if !conditions_text_e.is_empty() {
+        return .Err(conditions_text_e)
+    }
+    let conditions_attr_e = saml_attr_error(conditions,
+        ["NotBefore", "NotOnOrAfter"])
+    if !conditions_attr_e.is_empty() { return .Err(conditions_attr_e) }
     let cond_nb_r = xml_time_attr(conditions, "NotBefore", true)
     let conditions_not_before = match cond_nb_r {
         .Ok(v) => v,
@@ -1411,14 +2306,29 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         if ci >= conditions.children.len() { break }
         let child = conditions.children[ci]
         if child.local_name != "AudienceRestriction" {
-            return .Err("saml: condition ${child.local_name} is refused")
+            return .Err("saml: unsupported condition element is refused")
         }
         if child.namespace_uri != SAML_ASSERTION_NS {
             return .Err("saml: AudienceRestriction is not in the expected namespace")
         }
+        let restriction_e = saml_children_error(
+            child, ["Audience"], "AudienceRestriction")
+        if !restriction_e.is_empty() { return .Err(restriction_e) }
+        let restriction_attr_e = saml_attr_error(child, [])
+        if !restriction_attr_e.is_empty() {
+            return .Err(restriction_attr_e)
+        }
+        let restriction_text_e = saml_container_text_error(
+            child, "AudienceRestriction")
+        if !restriction_text_e.is_empty() {
+            return .Err(restriction_text_e)
+        }
         let audience_nodes = xml_children_named(child, "Audience")
         if audience_nodes.is_empty() {
             return .Err("saml: AudienceRestriction holds no Audience")
+        }
+        if audience_nodes.len() > 32 {
+            return .Err("saml: AudienceRestriction holds too many Audience values")
         }
         let restriction = Vec.new<str>()
         let ai: u64 = 0
@@ -1427,8 +2337,14 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
             if !audience_nodes[ai].children.is_empty() {
                 return .Err("saml: Audience must hold text only")
             }
+            let audience_attr_e = saml_attr_error(audience_nodes[ai], [])
+            if !audience_attr_e.is_empty() {
+                return .Err(audience_attr_e)
+            }
             let audience = xml_trim(audience_nodes[ai].text)
-            if audience.is_empty() || audience.len() > 1024 {
+            if audience != audience_nodes[ai].text
+                || has_identity_format_char(audience)
+                || audience.is_empty() || audience.len() > 512 {
                 return .Err("saml: Audience value is malformed")
             }
             audiences.push(audience.clone())
@@ -1441,24 +2357,80 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     if audiences.is_empty() {
         return .Err("saml: AudienceRestriction is absent")
     }
+    if audience_restrictions.len() > 8 {
+        return .Err("saml: too many AudienceRestriction elements")
+    }
     let authn_r = xml_one_child(assertion, "AuthnStatement", true)
     let authn_found = match authn_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let authn = authn_found ?? assertion
     let authn_e = saml_children_error(
         authn, ["AuthnContext", "SubjectLocality"], "AuthnStatement")
     if !authn_e.is_empty() { return .Err(authn_e) }
+    let authn_attr_e = saml_attr_error(authn,
+        ["AuthnInstant", "SessionIndex", "SessionNotOnOrAfter"])
+    if !authn_attr_e.is_empty() { return .Err(authn_attr_e) }
+    let authn_text_e = saml_container_text_error(
+        authn, "AuthnStatement")
+    if !authn_text_e.is_empty() { return .Err(authn_text_e) }
+    let session_index = xml_attr(authn, "SessionIndex")
+    if !(session_index is .None) {
+        let index = session_index ?? ""
+        if index.is_empty() || index.len() > 256
+            || index != xml_trim(index) || has_control(index)
+            || has_identity_format_char(index) {
+            return .Err("saml: SessionIndex is malformed")
+        }
+    }
+    let session_noa_r = xml_time_attr_opt(
+        authn, "SessionNotOnOrAfter")
+    let session_not_on_or_after = match session_noa_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
     let authn_instant_r = xml_time_attr(authn, "AuthnInstant", true)
     let authn_instant = match authn_instant_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
-    let context_class_ref = ""
+    let context_class_ref: Option<str> = .None
     let context_r = xml_one_child(authn, "AuthnContext", false)
     let context_found = match context_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let locality_r = xml_one_child(authn, "SubjectLocality", false)
+    let locality_found = match locality_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !(locality_found is .None) {
+        let locality = locality_found ?? authn
+        if !locality.children.is_empty()
+            || !xml_trim(locality.text).is_empty() {
+            return .Err("saml: SubjectLocality must hold no elements")
+        }
+    }
     if !(context_found is .None) {
         let context = context_found ?? authn
-        let ref_r = saml_leaf_text(context, "AuthnContextClassRef", false)
-        context_class_ref = match ref_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let context_e = saml_children_error(
+            context, ["AuthnContextClassRef"], "AuthnContext")
+        if !context_e.is_empty() { return .Err(context_e) }
+        let context_text_e = saml_container_text_error(
+            context, "AuthnContext")
+        if !context_text_e.is_empty() { return .Err(context_text_e) }
+        let ref_node_r = xml_one_child(
+            context, "AuthnContextClassRef", false)
+        let ref_found = match ref_node_r {
+            .Ok(v) => v, .Err(m) => return .Err(m),
+        }
+        if !(ref_found is .None) {
+            let ref_r = saml_leaf_text_strict(
+                context, "AuthnContextClassRef", true)
+            let ref_value = match ref_r {
+                .Ok(v) => v, .Err(m) => return .Err(m),
+            }
+            if ref_value.is_empty() {
+                return .Err("saml: AuthnContextClassRef is empty")
+            }
+            context_class_ref = .Some(ref_value)
+        }
     }
     let attributes = Vec.new<SamlAttribute>()
     let attrs_r = xml_one_child(assertion, "AttributeStatement", false)
@@ -1468,6 +2440,11 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         let statement_e = saml_children_error(
             statement, ["Attribute"], "AttributeStatement")
         if !statement_e.is_empty() { return .Err(statement_e) }
+        let statement_text_e = saml_container_text_error(
+            statement, "AttributeStatement")
+        if !statement_text_e.is_empty() {
+            return .Err(statement_text_e)
+        }
         let attribute_nodes = xml_children_named(statement, "Attribute")
         if attribute_nodes.len() > 128 {
             return .Err("saml: too many attributes")
@@ -1478,8 +2455,28 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
             let attr_node = attribute_nodes[i]
             let name_r = xml_req_attr(attr_node, "Name")
             let name = match name_r { .Ok(v) => v, .Err(m) => return .Err(m) }
-            if name.is_empty() || name.len() > 512 {
+            if name.is_empty() || name.len() > 512
+                || has_control(name)
+                || has_identity_format_char(name) {
                 return .Err("saml: attribute Name is malformed")
+            }
+            let attr_attr_e = saml_attr_error(attr_node,
+                ["Name", "NameFormat", "FriendlyName"])
+            if !attr_attr_e.is_empty() { return .Err(attr_attr_e) }
+            let attr_text_e = saml_container_text_error(
+                attr_node, "Attribute")
+            if !attr_text_e.is_empty() { return .Err(attr_text_e) }
+            // A NameFormat outside the registered set changes
+            // what the Name means to another processor.
+            let name_format = xml_opt_attr(attr_node, "NameFormat")
+            if !name_format.is_empty()
+                && name_format
+                    != "urn:oasis:names:tc:SAML:2.0:attrname-format:uri"
+                && name_format
+                    != "urn:oasis:names:tc:SAML:2.0:attrname-format:basic"
+                && name_format
+                    != "urn:oasis:names:tc:SAML:2.0:attrname-format:unspecified" {
+                return .Err("saml: attribute NameFormat is refused")
             }
             let attr_children_e = saml_children_error(
                 attr_node, ["AttributeValue"], "Attribute")
@@ -1492,8 +2489,8 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
             let di: u64 = 0
             loop {
                 if di >= attributes.len() { break }
-                if attributes[di].name == name {
-                    return .Err("saml: duplicate attribute ${name}")
+                if ascii_lower(attributes[di].name) == ascii_lower(name) {
+                    return .Err("saml: duplicate attribute")
                 }
                 di = di + 1
             }
@@ -1508,7 +2505,34 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
                 if !value_nodes[j].children.is_empty() {
                     return .Err("saml: AttributeValue must hold text only")
                 }
+                // xsi:nil="true" is not an empty-string value.
+                let vi: u64 = 0
+                loop {
+                    if vi >= value_nodes[j].attr_keys.len() { break }
+                    if xml_local_name(value_nodes[j].attr_keys[vi]) == "nil"
+                        && value_nodes[j].attr_namespaces[vi]
+                            == "http://www.w3.org/2001/XMLSchema-instance" {
+                        return .Err("saml: nil AttributeValue is refused")
+                    }
+                    // A typed value (xs:boolean "true") is not
+                    // the string a plain reader consumes.
+                    if xml_local_name(value_nodes[j].attr_keys[vi]) == "type"
+                        && value_nodes[j].attr_namespaces[vi]
+                            == "http://www.w3.org/2001/XMLSchema-instance" {
+                        let xsi_type = value_nodes[j].attr_values[vi]
+                        if xsi_type != "string"
+                            && !xsi_type.ends_with(":string") {
+                            return .Err("saml: typed AttributeValue is refused")
+                        }
+                    }
+                    vi = vi + 1
+                }
                 let value = xml_trim(value_nodes[j].text)
+                // " admins " must not collapse into admins.
+                if value != value_nodes[j].text
+                    || has_identity_format_char(value) {
+                    return .Err("saml: AttributeValue holds edge whitespace")
+                }
                 if value.len() > 4096 {
                     return .Err("saml: attribute value is too long")
                 }
@@ -1535,8 +2559,8 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
     .Ok(SamlResponse {
         id: id,
         issue_instant: issue_instant,
-        destination: xml_opt_attr(root, "Destination"),
-        in_response_to: xml_opt_attr(root, "InResponseTo"),
+        destination: xml_attr(root, "Destination"),
+        in_response_to: xml_attr(root, "InResponseTo"),
         issuer: issuer,
         status_code: status_code,
         sub_status_code: sub_status_code,
@@ -1544,8 +2568,13 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         assertion_issue_instant: assertion_issue_instant,
         assertion_issuer: assertion_issuer,
         name_id: name_id,
-        name_id_format: xml_opt_attr(name_id_node, "Format"),
-        session_index: xml_opt_attr(authn, "SessionIndex"),
+        name_id_format: xml_attr(name_id_node, "Format"),
+        name_qualifier: name_qualifier,
+        sp_name_qualifier: sp_name_qualifier,
+        sp_provided_id: sp_provided_id,
+        session_index: session_index,
+        session_not_on_or_after: session_not_on_or_after,
+        subject_address: subject_address,
         authn_instant: authn_instant,
         authn_context_class_ref: context_class_ref,
         conditions_not_before: conditions_not_before,
@@ -1555,7 +2584,7 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
         recipient: recipient,
         subject_not_before: subject_not_before,
         subject_not_on_or_after: subject_not_on_or_after,
-        subject_in_response_to: xml_opt_attr(scd, "InResponseTo"),
+        subject_in_response_to: xml_attr(scd, "InResponseTo"),
         attributes: attributes,
         response_signature_present: !xml_children_named(root, "Signature").is_empty(),
         assertion_signature_present: !xml_children_named(assertion, "Signature").is_empty(),
@@ -1564,7 +2593,19 @@ pub fn parse_saml_response_unverified(xml: str) -> Result<SamlResponse, str> {
 }
 
 pub fn parse_saml_response_post_unverified(field_value: str) -> Result<SamlResponse, str> {
-    let decoded_r = b64_decode(field_value)
+    // Cap before any decode allocation; a Redirect-binding
+    // query string is not a POST field and fails typed, so no
+    // caller can believe query-string signature verification
+    // happened here (it is not implemented anywhere).
+    if field_value.len() > 700000 {
+        return .Err("saml: SAMLResponse field exceeds the size cap")
+    }
+    if field_value.contains("&")
+        || field_value.starts_with("SAMLResponse=")
+        || field_value.contains("RelayState=") {
+        return .Err("saml: unsupported_binding: expected a POST SAMLResponse field")
+    }
+    let decoded_r = b64_decode(xml_strip_ws(field_value))
     let decoded = match decoded_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
@@ -1575,6 +2616,157 @@ pub fn parse_saml_response_post_unverified(field_value: str) -> Result<SamlRespo
         .Err(_) => return .Err("saml: response is not valid utf-8"),
     }
     parse_saml_response_unverified(text)
+}
+
+// One ACS POST body, split strictly: exactly one SAMLResponse
+// field, at most one RelayState field, no other fields, body
+// capped before decoding. Duplicate fields are refused, never
+// first-or-last-wins. relay_state keeps absent (.None) distinct
+// from present-but-empty (.Some("")).
+pub struct SamlAcsPost {
+    pub saml_response: str
+    pub relay_state: Option<str>
+}
+
+priv fn form_url_decode(value: str) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= value.len() { break }
+        let b = value.byte(i)
+        if b == 43 {
+            buf.push_byte(32)
+            i = i + 1
+        } else if b == 37 {
+            if i + 2 >= value.len() {
+                return .Err("saml: form field encoding is malformed")
+            }
+            let hi = hex_val(value.byte(i + 1))
+            let lo = hex_val(value.byte(i + 2))
+            if hi < 0 || lo < 0 {
+                return .Err("saml: form field encoding is malformed")
+            }
+            let decoded = (hi * 16 + lo).to_u8()
+            // Form fields here are ASCII (base64, opaque token,
+            // field names); anything else is refused rather
+            // than lossy-decoded.
+            if decoded > 126
+                || (decoded < 32 && decoded != 9
+                    && decoded != 10 && decoded != 13) {
+                return .Err("saml: form field encoding is malformed")
+            }
+            buf.push_byte(decoded)
+            i = i + 3
+        } else {
+            if b > 126
+                || (b < 32 && b != 9 && b != 10 && b != 13) {
+                return .Err("saml: form field encoding is malformed")
+            }
+            buf.push_byte(b)
+            i = i + 1
+        }
+    }
+    .Ok(buf.to_str() ?? "")
+}
+
+pub fn parse_saml_acs_post(body: str) -> Result<SamlAcsPost, str> {
+    if body.is_empty() || body.len() > 700000 {
+        return .Err("saml: ACS POST body exceeds the size cap")
+    }
+    let saml_response = ""
+    let relay_state: Option<str> = .None
+    let seen_response = false
+    let seen_relay = false
+    for part in body.split("&") {
+        if part.is_empty() {
+            return .Err("saml: ACS POST body is malformed")
+        }
+        let eq = (try part.find("=")).ok()
+        if eq is .None {
+            return .Err("saml: ACS POST field has no value separator")
+        }
+        let at = eq ?? 0
+        let name_r = form_url_decode(part[0..at].clone())
+        let name = match name_r {
+            .Ok(v) => v, .Err(m) => return .Err(m),
+        }
+        let value_r = form_url_decode(
+            part[at + 1..part.len()].clone())
+        let value = match value_r {
+            .Ok(v) => v, .Err(m) => return .Err(m),
+        }
+        if name == "SAMLResponse" {
+            if seen_response {
+                return .Err("saml: duplicate SAMLResponse field")
+            }
+            seen_response = true
+            saml_response = value
+        } else if name == "RelayState" {
+            if seen_relay {
+                return .Err("saml: duplicate RelayState field")
+            }
+            seen_relay = true
+            if !relay_state_error(value).is_empty() {
+                return .Err("saml: RelayState is malformed")
+            }
+            relay_state = .Some(value)
+        } else {
+            return .Err("saml: unexpected ACS POST field")
+        }
+    }
+    if !seen_response || saml_response.is_empty() {
+        return .Err("saml: SAMLResponse field is absent")
+    }
+    .Ok(SamlAcsPost {
+        saml_response: saml_response,
+        relay_state: relay_state,
+    })
+}
+
+// Replay defence material for the caller's store. The key is
+// SHA-256 hex over issuer | SP entity | assertion ID (the SP
+// is included so a store shared across SPs cannot be poisoned
+// cross-SP). Protocol: consume the pending record by browser
+// session hash atomically before verify; only after a
+// successful production signature verification, atomically
+// check-and-insert this key (unique constraint, conflict =
+// replayed, no session) in the same transaction that creates
+// the session, or insert first if that is impossible; retain
+// until saml_replay_expires_at and never clean up earlier; a
+// failed verify inserts nothing, so a damaged assertion cannot
+// poison the ID of a later valid one. The store must be shared
+// across instances; a per-process cache behind a load balancer
+// is a replay waiting for the second instance.
+pub fn saml_replay_key(sp_entity_id: str, response: SamlResponse) -> Result<str, str> {
+    if !entity_id_error(sp_entity_id).is_empty()
+        || sp_entity_id.contains("|")
+        || !entity_id_error(response.issuer).is_empty()
+        || response.issuer.contains("|") {
+        return .Err("saml: replay key identity is malformed")
+    }
+    if response.assertion_id.is_empty()
+        || response.assertion_id.len() > 128
+        || !xml_ncname_error(response.assertion_id).is_empty() {
+        return .Err("saml: assertion ID is malformed")
+    }
+    .Ok(sha256_hex(
+        "${response.issuer}|${sp_entity_id}|${response.assertion_id}"))
+}
+
+pub fn saml_replay_expires_at(response: SamlResponse, skew_seconds: i64) -> Result<i64, str> {
+    if skew_seconds < 0 || skew_seconds > 120 {
+        return .Err("clock skew must be 0 to 120 seconds")
+    }
+    let latest = if response.conditions_not_on_or_after
+        > response.subject_not_on_or_after {
+        response.conditions_not_on_or_after
+    } else {
+        response.subject_not_on_or_after
+    }
+    if latest <= 0 {
+        return .Err("saml: assertion expiry is malformed")
+    }
+    .Ok(latest + skew_seconds)
 }
 
 
@@ -1589,9 +2781,9 @@ priv fn saml_signature_method_allowed(alg: str) -> bool {
     alg == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
         || alg == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384"
         || alg == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512"
-        || alg == "http://www.w3.org/2009/xmldsig11#ecdsa-sha256"
-        || alg == "http://www.w3.org/2009/xmldsig11#ecdsa-sha384"
-        || alg == "http://www.w3.org/2009/xmldsig11#ecdsa-sha512"
+        || alg == "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
+        || alg == "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384"
+        || alg == "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512"
 }
 
 priv fn saml_digest_method_allowed(alg: str) -> bool {
@@ -1636,13 +2828,13 @@ pub fn saml_signature_presence(response: SamlResponse) -> Result<str, str> {
         if i >= response.signatures.len() { break }
         let info = response.signatures[i]
         if !saml_canon_allowed(info.canonicalization_method) {
-            return .Err("saml: canonicalization method is refused: ${info.canonicalization_method}")
+            return .Err("saml: canonicalization method is refused")
         }
         if !saml_signature_method_allowed(info.signature_method) {
-            return .Err("saml: signature method is refused: ${info.signature_method}")
+            return .Err("saml: signature method is refused")
         }
         if !saml_digest_method_allowed(info.digest_method) {
-            return .Err("saml: digest method is refused: ${info.digest_method}")
+            return .Err("saml: digest method is refused")
         }
         let enclosing_id = if info.scope == "response" {
             response.id.clone()
@@ -1668,6 +2860,26 @@ pub fn saml_signature_presence(response: SamlResponse) -> Result<str, str> {
         if !info.signature_value_present {
             return .Err("saml: SignatureValue is absent or not base64")
         }
+        let expected_digest = if info.digest_method.ends_with("sha256") {
+            32
+        } else if info.digest_method.ends_with("sha384") {
+            48
+        } else {
+            64
+        }
+        if info.digest_value_len != expected_digest {
+            return .Err("saml: DigestValue length does not match the digest method")
+        }
+        if info.signature_method.contains("#rsa-") {
+            if info.signature_value_len < 128
+                || info.signature_value_len > 512 {
+                return .Err("saml: SignatureValue length is refused for RSA")
+            }
+        } else if info.signature_value_len != 64
+            && info.signature_value_len != 96
+            && info.signature_value_len != 132 {
+            return .Err("saml: SignatureValue length is refused for ECDSA")
+        }
         scopes.push(info.scope.clone())
         i = i + 1
     }
@@ -1680,82 +2892,139 @@ pub fn saml_signature_presence(response: SamlResponse) -> Result<str, str> {
 // and no response is ever accepted for sign-in through it. The
 // distinct error for an otherwise-valid response names that
 // boundary; earlier errors name the profile check that failed.
-pub fn verify_saml_response(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pending: SamlPendingRequest, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
-    verify_saml_response_inner(xml, sp, idp, pending, "", false, now, skew_seconds)
+//
+// Atomic ACS protocol around this call (caller store): consume
+// the pending record by browser_session_hash atomically before
+// verify (a failed verify still burns it; there is no retry
+// oracle), present the RelayState exactly as posted (.None when
+// the field was absent), and after a successful production
+// verification check-and-insert saml_replay_key before creating
+// the session, rotating the pre-login session id.
+pub fn verify_saml_response(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pending: SamlPendingRequest, presented_relay_state: Option<str>, browser_session_hash: str, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
+    verify_saml_response_inner(xml, sp, idp, pending,
+        presented_relay_state, browser_session_hash, "", now,
+        skew_seconds)
 }
 
-// As verify_saml_response, plus the RelayState presented on the
-// ACS POST, compared constant-time against the pending record.
-// Callers whose pending record carries a RelayState must use
-// this entry point; the plain one refuses such records instead
-// of skipping the comparison.
-pub fn verify_saml_response_with_relay_state(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pending: SamlPendingRequest, presented_relay_state: str, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
+// As verify_saml_response, plus an expected
+// AuthnContextClassRef (e.g. the MFA class requested via
+// saml_authn_request_xml_with_options): a response asserting a
+// weaker/absent class is refused, so requesting MFA cannot be
+// silently downgraded by the IdP response.
+pub fn verify_saml_response_with_context(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pending: SamlPendingRequest, presented_relay_state: Option<str>, browser_session_hash: str, expected_authn_context: str, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
     verify_saml_response_inner(
-        xml, sp, idp, pending, presented_relay_state, true, now, skew_seconds)
+        xml, sp, idp, pending, presented_relay_state,
+        browser_session_hash, expected_authn_context, now,
+        skew_seconds)
 }
 
-priv fn verify_saml_response_inner(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pending: SamlPendingRequest, presented_relay_state: str, relay_presented: bool, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
+priv fn verify_saml_response_inner(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pending: SamlPendingRequest, presented_relay_state: Option<str>, browser_session_hash: str, expected_authn_context: str, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
     let e = saml_config_error(sp, idp)
     if !e.is_empty() { return .Err(e) }
     e = now_error(now)
     if !e.is_empty() { return .Err(e) }
-    if skew_seconds < 0 || skew_seconds > 300 {
-        return .Err("clock skew must be 0 to 300 seconds")
+    // Skew is policy, capped hard: the effective acceptance
+    // window widens by twice the skew.
+    if skew_seconds < 0 || skew_seconds > 120 {
+        return .Err("clock skew must be 0 to 120 seconds")
     }
     // The pending record itself is validated, not trusted: a
-    // hand-built record with an empty request id must not match
-    // an unsolicited response with no InResponseTo, a record
-    // from another tenant must not verify here, and expiry must
-    // be a near-term deadline, not the year 2100.
-    e = saml_request_id_error(pending.request_id)
-    if !e.is_empty() { return .Err("pending saml request: ${e}") }
+    // hand-built record with an empty or predictable request id
+    // must not match an unsolicited response, a record from
+    // another tenant/IdP/SP/ACS must not verify here, and its
+    // lifetime and window are bounded. Pending expiry uses no
+    // skew: the same clock minted and checks it.
+    e = saml_pending_error(pending)
+    if !e.is_empty() { return .Err(e) }
     if pending.tenant_id != sp.tenant_id {
         return .Err("pending saml request belongs to another tenant")
     }
-    if pending.relay_state.len() > 80 || has_control(pending.relay_state) {
-        return .Err("pending saml request relay state is malformed")
+    if pending.idp_entity_id != idp.entity_id
+        || pending.sp_entity_id != sp.entity_id
+        || pending.acs_url != sp.acs_url {
+        return .Err("pending saml request belongs to another IdP/SP flow")
     }
-    if now > pending.expires_at {
+    if now < pending.created_at || now >= pending.expires_at {
         return .Err("pending saml request has expired")
     }
-    if pending.expires_at > now + 3600 {
-        return .Err("pending saml request expiry is too far in the future")
+    if !session_hash_error(browser_session_hash).is_empty()
+        || !ct_eq_str(browser_session_hash,
+            pending.browser_session_hash) {
+        return .Err("saml: browser session does not match the pending request")
     }
-    if relay_presented {
-        if presented_relay_state.len() > 80
-            || !ct_eq_str(presented_relay_state, pending.relay_state) {
+    // RelayState: absent, empty, and token are three states.
+    // A pending token must be presented exactly; no token means
+    // only absent/empty may be presented. The value is an
+    // opaque token, never a redirect target.
+    if pending.relay_state.is_empty() {
+        if !(presented_relay_state is .None)
+            && (presented_relay_state ?? "") != "" {
             return .Err("saml: RelayState does not match the pending request")
         }
-    } else if !pending.relay_state.is_empty() {
-        return .Err("saml: RelayState was not presented for comparison")
+    } else {
+        if presented_relay_state is .None {
+            return .Err("saml: RelayState was not presented for comparison")
+        }
+        let presented = presented_relay_state ?? ""
+        if !relay_state_error(presented).is_empty()
+            || !ct_eq_str(presented, pending.relay_state) {
+            return .Err("saml: RelayState does not match the pending request")
+        }
     }
     let parsed_r = parse_saml_response_unverified(xml)
     let response = match parsed_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
     }
+    // Signature shape before profile semantics: unverified
+    // semantics are not processed ahead of the signature policy.
+    let presence_r = saml_signature_presence(response)
+    match presence_r {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
     if response.status_code != "urn:oasis:names:tc:SAML:2.0:status:Success" {
-        return .Err("saml: status is not Success (${response.status_code})")
+        return .Err("saml: status is not Success")
+    }
+    if !(response.sub_status_code is .None) {
+        return .Err("saml: Success status carries a sub-status")
+    }
+    if !(response.subject_address is .None) {
+        return .Err("saml: SubjectConfirmationData Address restriction cannot be checked here")
     }
     if response.issuer != idp.entity_id
         || response.assertion_issuer != idp.entity_id {
         return .Err("saml: issuer does not match the configured IdP")
     }
-    if response.destination != sp.acs_url {
+    // Destination and Recipient are exact byte matches against
+    // the ACS URL as registered with the IdP: no trailing-slash,
+    // port, case, or percent-encoding normalization, which would
+    // be a differential against what the IdP signed.
+    if response.destination is .None
+        || (response.destination ?? "") != sp.acs_url {
         return .Err("saml: Destination does not match the ACS url")
     }
-    if response.in_response_to.is_empty()
-        || response.subject_in_response_to.is_empty()
-        || !ct_eq_str(response.in_response_to, pending.request_id)
-        || !ct_eq_str(response.subject_in_response_to, pending.request_id) {
+    // Both InResponseTo values must be present and match the
+    // consumed pending record; two absences never match.
+    if response.in_response_to is .None
+        || response.subject_in_response_to is .None
+        || !ct_eq_str(response.in_response_to ?? "",
+            pending.request_id)
+        || !ct_eq_str(response.subject_in_response_to ?? "",
+            pending.request_id) {
         return .Err("saml: InResponseTo does not match the pending request")
     }
     if response.recipient != sp.acs_url {
         return .Err("saml: Recipient does not match the ACS url")
     }
     if !sp.name_id_format.is_empty()
-        && response.name_id_format != sp.name_id_format {
+        && (response.name_id_format is .None
+            || (response.name_id_format ?? "") != sp.name_id_format) {
         return .Err("saml: NameID format does not match the SP policy")
+    }
+    if !(response.sp_name_qualifier is .None)
+        && (response.sp_name_qualifier ?? "") != sp.entity_id {
+        return .Err("saml: NameID SPNameQualifier is not this SP")
     }
     // Every AudienceRestriction must contain this SP (AND
     // semantics); one matching restriction does not excuse
@@ -1775,27 +3044,63 @@ priv fn verify_saml_response_inner(xml: str, sp: SamlSpConfig, idp: SamlIdpConfi
         || now - skew_seconds >= response.conditions_not_on_or_after {
         return .Err("saml: assertion conditions window does not cover now")
     }
+    // Lifetime caps bound both the acceptance window and the
+    // replay-store retention it implies.
     if response.conditions_not_on_or_after
-        - response.conditions_not_before > 3600 {
+        - response.conditions_not_before > 600 {
         return .Err("saml: assertion conditions window is too long")
     }
-    if response.subject_not_before > 0
-        && now + skew_seconds < response.subject_not_before {
+    if !(response.subject_not_before is .None)
+        && now + skew_seconds < (response.subject_not_before ?? 0) {
         return .Err("saml: subject confirmation is not yet valid")
     }
     if now - skew_seconds >= response.subject_not_on_or_after {
         return .Err("saml: subject confirmation has expired")
     }
-    if response.subject_not_on_or_after > now + 3600 + skew_seconds {
+    let subject_start = response.conditions_not_before
+    if !(response.subject_not_before is .None)
+        && (response.subject_not_before ?? 0) > subject_start {
+        subject_start = response.subject_not_before ?? 0
+    }
+    if response.subject_not_on_or_after - subject_start > 600
+        || response.subject_not_on_or_after <= subject_start {
         return .Err("saml: subject confirmation window is too long")
     }
+    if !(response.session_not_on_or_after is .None) {
+        let session_noa = response.session_not_on_or_after ?? 0
+        if now - skew_seconds >= session_noa {
+            return .Err("saml: SessionNotOnOrAfter has passed")
+        }
+        // A session bound years out would let a caller mint a
+        // near-permanent session from one assertion; cap it at
+        // the same 8h horizon as AuthnInstant freshness. The
+        // caller session lifetime is min(SP policy, this bound).
+        if session_noa > now + 28800 + skew_seconds {
+            return .Err("saml: SessionNotOnOrAfter is too far in the future")
+        }
+    }
+    if !expected_authn_context.is_empty() {
+        if !entity_id_error(expected_authn_context).is_empty() {
+            return .Err("expected authn context is malformed")
+        }
+        if response.authn_context_class_ref is .None
+            || (response.authn_context_class_ref ?? "")
+                != expected_authn_context {
+            return .Err("saml: AuthnContextClassRef does not match the requested context")
+        }
+    }
     // Freshness: IssueInstant of response and assertion must be
-    // near now, and the authentication itself must not be stale
-    // beyond an SSO session bound.
+    // near now and not before the request that prompted them,
+    // and the authentication itself must not be stale beyond
+    // an SSO session bound. A ForceAuthn flow additionally
+    // requires authentication at or after the request.
     if response.issue_instant > now + 600 + skew_seconds
         || response.issue_instant < now - 600 - skew_seconds
         || response.assertion_issue_instant > now + 600 + skew_seconds
-        || response.assertion_issue_instant < now - 600 - skew_seconds {
+        || response.assertion_issue_instant < now - 600 - skew_seconds
+        || response.issue_instant < pending.created_at - skew_seconds
+        || response.assertion_issue_instant
+            < pending.created_at - skew_seconds {
         return .Err("saml: IssueInstant is not fresh")
     }
     if response.authn_instant > now + skew_seconds {
@@ -1804,10 +3109,9 @@ priv fn verify_saml_response_inner(xml: str, sp: SamlSpConfig, idp: SamlIdpConfi
     if response.authn_instant < now - 28800 - skew_seconds {
         return .Err("saml: AuthnInstant is too old")
     }
-    let presence_r = saml_signature_presence(response)
-    match presence_r {
-        .Ok(_) => {},
-        .Err(m) => return .Err(m),
+    if pending.force_authn
+        && response.authn_instant < pending.created_at - skew_seconds {
+        return .Err("saml: ForceAuthn was requested but AuthnInstant predates the request")
     }
     .Err("saml: XML Signature verification is not implemented in this stage; response must not be trusted")
 }

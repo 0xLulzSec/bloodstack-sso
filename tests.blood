@@ -1,6 +1,7 @@
 namespace bloodstack_sso
 
 const NOW: i64 = 1893456000
+const SESSION_HASH: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 fn ent(start: u8) -> Vec<u8> {
     let out = Vec.new<u8>()
@@ -196,6 +197,7 @@ test "scim list response roundtrip" {
         start_index: 1,
         items_per_page: 1,
         resources: [user_json.clone()],
+        next_cursor: "", previous_cursor: "",
     }
     let encoded = scim_list_encode(list)
     assert encoded is .Ok(v)
@@ -218,6 +220,7 @@ test "scim list response roundtrip" {
     let bad_page = ScimListResponse {
         total_results: 1, start_index: 0, items_per_page: 1,
         resources: [user_json.clone()],
+        next_cursor: "", previous_cursor: "",
     }
     assert scim_list_encode(bad_page) is .Err(_)
     assert scim_list_decode("{\"totalResults\":\"2\"}") is .Err(_)
@@ -406,18 +409,36 @@ fn saml_idp() -> SamlIdpConfig {
 fn saml_pending() -> SamlPendingRequest {
     SamlPendingRequest {
         tenant_id: "tenant-a",
-        request_id: "_req12345678",
+        idp_entity_id: "https://idp.example.com/entity",
+        sp_entity_id: "https://app.example.com/saml",
+        acs_url: "https://app.example.com/saml/acs",
+        request_id: "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
         relay_state: "",
+        browser_session_hash: SESSION_HASH,
+        force_authn: false,
+        created_at: NOW,
         expires_at: NOW + 600,
     }
 }
 
+// Canonical ACS presentation for a pending record: its own
+// RelayState (absent when empty) and browser session hash.
+fn saml_verify(xml: str, pending: SamlPendingRequest, now: i64, skew: i64) -> Result<SamlResponse, str> {
+    let presented: Option<str> = if pending.relay_state.is_empty() {
+        .None
+    } else {
+        .Some(pending.relay_state.clone())
+    }
+    verify_saml_response(xml, saml_sp(), saml_idp(), pending,
+        presented, pending.browser_session_hash, now, skew)
+}
+
 fn saml_signature_xml(scope_id: str, signature_method: str, reference_uri: str) -> str {
-    "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"${signature_method}\"/><ds:Reference URI=\"${reference_uri}\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>aGVsbG8td29ybGQ=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>c2lnbmF0dXJlLXZhbHVl</ds:SignatureValue></ds:Signature>"
+    "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"${signature_method}\"/><ds:Reference URI=\"${reference_uri}\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==</ds:SignatureValue></ds:Signature>"
 }
 
 fn saml_response_xml(signature: str, issuer: str, destination: str, in_response_to: str, audience: str, recipient: str, status: str, conditions_noa: str) -> str {
-    "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"${destination}\" InResponseTo=\"${in_response_to}\"><saml:Issuer>${issuer}</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"${status}\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>${issuer}</saml:Issuer>${signature}<saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"${recipient}\" InResponseTo=\"${in_response_to}\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2029-12-31T23:55:00Z\" NotOnOrAfter=\"${conditions_noa}\"><saml:AudienceRestriction><saml:Audience>${audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+    "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"${destination}\" InResponseTo=\"${in_response_to}\"><saml:Issuer>${issuer}</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"${status}\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>${issuer}</saml:Issuer>${signature}<saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"${recipient}\" InResponseTo=\"${in_response_to}\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"${conditions_noa}\"><saml:AudienceRestriction><saml:Audience>${audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
 }
 
 fn saml_good_signature() -> str {
@@ -432,7 +453,7 @@ fn saml_good_xml() -> str {
         saml_good_signature(),
         "https://idp.example.com/entity",
         "https://app.example.com/saml/acs",
-        "_req12345678",
+        "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
         "https://app.example.com/saml",
         "https://app.example.com/saml/acs",
         "urn:oasis:names:tc:SAML:2.0:status:Success",
@@ -444,7 +465,7 @@ fn saml_xml_with_signature(signature: str) -> str {
         signature,
         "https://idp.example.com/entity",
         "https://app.example.com/saml/acs",
-        "_req12345678",
+        "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
         "https://app.example.com/saml",
         "https://app.example.com/saml/acs",
         "urn:oasis:names:tc:SAML:2.0:status:Success",
@@ -464,7 +485,7 @@ test "iso8601 and base64" {
 
 test "saml authn request generation" {
     let r = saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
-        NOW, 600, "relay-1", false, false)
+        NOW, 600, "relay-1", SESSION_HASH, false, false)
     assert r is .Ok(v) && v.id.starts_with("_") && v.expires_at == NOW + 600
         && v.xml.contains("AssertionConsumerServiceURL=\"https://app.example.com/saml/acs\"")
         && v.xml.contains("<saml:Issuer>https://app.example.com/saml</saml:Issuer>")
@@ -473,36 +494,41 @@ test "saml authn request generation" {
         && v.post_form_html.contains("name=\"SAMLRequest\"")
         && v.post_form_html.contains("name=\"RelayState\" value=\"relay-1\"")
     let req = match r { .Ok(v) => v, .Err(_) => SamlAuthnRequest {
-        tenant_id: "", id: "", xml: "", post_form_html: "", relay_state: "", expires_at: 0 } }
+        tenant_id: "", idp_entity_id: "", sp_entity_id: "",
+        acs_url: "", id: "", xml: "", post_form_html: "",
+        relay_state: "", browser_session_hash: "",
+        force_authn: false, created_at: 0, expires_at: 0 } }
     let pending = saml_pending_from_request(req)
     assert pending.request_id == req.id && pending.relay_state == "relay-1"
     assert xml_parse_document(req.xml) is .Ok(v) && v.local_name == "AuthnRequest"
-    // ForceAuthn and IsPassive land on the request element.
-    let forced = saml_authn_request_xml(saml_sp(), saml_idp(), "_req12345678", NOW, true, true)
-    assert forced is .Ok(v)
-        && v.contains("ForceAuthn=\"true\"")
-        && v.contains("IsPassive=\"true\"")
+    // ForceAuthn / IsPassive land on the request element, but
+    // never both at once (contradictory for IdPs).
+    let forced = saml_authn_request_xml(saml_sp(), saml_idp(), "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", NOW, true, false)
+    assert forced is .Ok(v) && v.contains("ForceAuthn=\"true\"")
+    let passive = saml_authn_request_xml(saml_sp(), saml_idp(), "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", NOW, false, true)
+    assert passive is .Ok(v) && v.contains("IsPassive=\"true\"")
+    assert saml_authn_request_xml(saml_sp(), saml_idp(), "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", NOW, true, true) is .Err(_)
     // Refusals: weak entropy, bad request id, http endpoints,
     // oversized RelayState.
     assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11).slice(0, 8),
-        NOW, 600, "relay-1", false, false) is .Err(_)
+        NOW, 600, "relay-1", SESSION_HASH, false, false) is .Err(_)
     assert saml_authn_request_xml(saml_sp(), saml_idp(), "9bad", NOW, false, false) is .Err(_)
     let http_idp = SamlIdpConfig {
         entity_id: "https://idp.example.com/entity",
         sso_url: "http://idp.example.com/sso",
     }
     assert saml_begin_authn_request(saml_sp(), http_idp, ent(11),
-        NOW, 600, "relay-1", false, false) is .Err(_)
+        NOW, 600, "relay-1", SESSION_HASH, false, false) is .Err(_)
     assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
         NOW, 600, "relay state that is far too long for the bindings limit of eighty bytes in total, surely..",
-        false, false) is .Err(_)
+        SESSION_HASH, false, false) is .Err(_)
 }
 
 test "saml response structural parse with signature shape" {
     let r = parse_saml_response_unverified(saml_good_xml())
     assert r is .Ok(v) && v.name_id == "user@example.com"
         && v.issuer == "https://idp.example.com/entity"
-        && v.session_index == "sess-1"
+        && (v.session_index ?? "") == "sess-1"
         && v.audiences.len() == 1
         && v.attributes.len() == 2
         && v.attributes[1].values.len() == 2
@@ -518,15 +544,18 @@ test "saml response structural parse with signature shape" {
     let parsed = match r {
         .Ok(v) => v,
         .Err(_) => SamlResponse {
-                id: "", issue_instant: 0, destination: "",
-                in_response_to: "", issuer: "", status_code: "",
-                sub_status_code: "", assertion_id: "", assertion_issue_instant: 0,
-                assertion_issuer: "", name_id: "", name_id_format: "",
-                session_index: "", authn_instant: 0,
-                authn_context_class_ref: "", conditions_not_before: 0,
+                id: "", issue_instant: 0, destination: .None,
+                in_response_to: .None, issuer: "", status_code: "",
+                sub_status_code: .None, assertion_id: "", assertion_issue_instant: 0,
+                assertion_issuer: "", name_id: "", name_id_format: .None,
+                name_qualifier: .None, sp_name_qualifier: .None,
+                sp_provided_id: .None,
+                session_index: .None, session_not_on_or_after: .None,
+                subject_address: .None, authn_instant: 0,
+                authn_context_class_ref: .None, conditions_not_before: 0,
                 conditions_not_on_or_after: 0, audiences: Vec.new<str>(), audience_restrictions: Vec.new<Vec<str>>(),
-                recipient: "", subject_not_before: 0,
-                subject_not_on_or_after: 0, subject_in_response_to: "",
+                recipient: "", subject_not_before: .None,
+                subject_not_on_or_after: 0, subject_in_response_to: .None,
                 attributes: Vec.new<SamlAttribute>(),
                 response_signature_present: false,
                 assertion_signature_present: false,
@@ -544,14 +573,14 @@ test "saml signature presence refusals" {
     let unsigned = saml_xml_with_signature("")
     let parsed = parse_saml_response_unverified(unsigned)
     assert parsed is .Ok(v) && v.signatures.is_empty()
-    assert verify_saml_response(unsigned, saml_sp(), saml_idp(),
+    assert saml_verify(unsigned,
         saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("no signature")
     // SHA-1 signature method is refused by the presence policy.
     let sha1 = saml_xml_with_signature(saml_signature_xml(
         "_assert1",
         "http://www.w3.org/2000/09/xmldsig#rsa-sha1",
         "#_assert1"))
-    assert verify_saml_response(sha1, saml_sp(), saml_idp(),
+    assert saml_verify(sha1,
         saml_pending(), NOW + 60, 60) is .Err(m)
         && m.contains("signature method is refused")
     // HMAC signature method is refused.
@@ -559,7 +588,7 @@ test "saml signature presence refusals" {
         "_assert1",
         "http://www.w3.org/2000/09/xmldsig#hmac-sha1",
         "#_assert1"))
-    assert verify_saml_response(hmac, saml_sp(), saml_idp(),
+    assert saml_verify(hmac,
         saml_pending(), NOW + 60, 60) is .Err(_)
     // Reference naming a different element is refused
     // (signature-wrapping shape).
@@ -567,7 +596,7 @@ test "saml signature presence refusals" {
         "_assert1",
         "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
         "#_resp1"))
-    assert verify_saml_response(wrapped, saml_sp(), saml_idp(),
+    assert saml_verify(wrapped,
         saml_pending(), NOW + 60, 60) is .Err(m)
         && m.contains("Reference does not name")
     // Structurally incomplete signature: refused at parse time.
@@ -576,8 +605,8 @@ test "saml signature presence refusals" {
     assert parse_saml_response_unverified(hollow) is .Err(_)
     // Non-base64 SignatureValue fails the presence policy.
     let garbage = saml_xml_with_signature(
-        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>aGVsbG8=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>not!base64</ds:SignatureValue></ds:Signature>")
-    assert verify_saml_response(garbage, saml_sp(), saml_idp(),
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>aGVsbG8=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>not!base64</ds:SignatureValue></ds:Signature>")
+    assert saml_verify(garbage,
         saml_pending(), NOW + 60, 60) is .Err(m)
         && m.contains("SignatureValue")
 }
@@ -586,7 +615,7 @@ test "saml verify fails closed" {
     // Structurally perfect, signature present and well shaped:
     // still refused, because XML Signature verification is not
     // implemented in this stage.
-    let r = verify_saml_response(saml_good_xml(), saml_sp(), saml_idp(),
+    let r = saml_verify(saml_good_xml(),
         saml_pending(), NOW + 60, 60)
     assert r is .Err(m)
         && m.contains("XML Signature verification is not implemented")
@@ -596,29 +625,29 @@ test "saml profile checks" {
     let wrong_issuer = saml_response_xml(
         saml_good_signature(),
         "https://evil.example.com/entity", "https://app.example.com/saml/acs",
-        "_req12345678", "https://app.example.com/saml",
+        "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", "https://app.example.com/saml",
         "https://app.example.com/saml/acs",
         "urn:oasis:names:tc:SAML:2.0:status:Success",
         "2030-01-01T00:10:00Z")
-    assert verify_saml_response(wrong_issuer, saml_sp(), saml_idp(),
+    assert saml_verify(wrong_issuer,
         saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("issuer")
     let wrong_audience = saml_response_xml(
         saml_good_signature(),
         "https://idp.example.com/entity", "https://app.example.com/saml/acs",
-        "_req12345678", "https://other.example.com/saml",
+        "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", "https://other.example.com/saml",
         "https://app.example.com/saml/acs",
         "urn:oasis:names:tc:SAML:2.0:status:Success",
         "2030-01-01T00:10:00Z")
-    assert verify_saml_response(wrong_audience, saml_sp(), saml_idp(),
+    assert saml_verify(wrong_audience,
         saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("audience")
     let wrong_recipient = saml_response_xml(
         saml_good_signature(),
         "https://idp.example.com/entity", "https://app.example.com/saml/acs",
-        "_req12345678", "https://app.example.com/saml",
+        "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", "https://app.example.com/saml",
         "https://evil.example.com/acs",
         "urn:oasis:names:tc:SAML:2.0:status:Success",
         "2030-01-01T00:10:00Z")
-    assert verify_saml_response(wrong_recipient, saml_sp(), saml_idp(),
+    assert saml_verify(wrong_recipient,
         saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("Recipient")
     let wrong_in_response = saml_response_xml(
         saml_good_signature(),
@@ -627,28 +656,28 @@ test "saml profile checks" {
         "https://app.example.com/saml/acs",
         "urn:oasis:names:tc:SAML:2.0:status:Success",
         "2030-01-01T00:10:00Z")
-    assert verify_saml_response(wrong_in_response, saml_sp(), saml_idp(),
+    assert saml_verify(wrong_in_response,
         saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("InResponseTo")
     let expired = saml_response_xml(
         saml_good_signature(),
         "https://idp.example.com/entity", "https://app.example.com/saml/acs",
-        "_req12345678", "https://app.example.com/saml",
+        "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", "https://app.example.com/saml",
         "https://app.example.com/saml/acs",
         "urn:oasis:names:tc:SAML:2.0:status:Success",
         "2029-12-31T23:59:00Z")
-    assert verify_saml_response(expired, saml_sp(), saml_idp(),
+    assert saml_verify(expired,
         saml_pending(), NOW + 60, 0) is .Err(_)
     let failure_status = saml_response_xml(
         saml_good_signature(),
         "https://idp.example.com/entity", "https://app.example.com/saml/acs",
-        "_req12345678", "https://app.example.com/saml",
+        "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", "https://app.example.com/saml",
         "https://app.example.com/saml/acs",
         "urn:oasis:names:tc:SAML:2.0:status:Responder",
         "2030-01-01T00:10:00Z")
-    assert verify_saml_response(failure_status, saml_sp(), saml_idp(),
+    assert saml_verify(failure_status,
         saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("not Success")
     // Expired pending request.
-    assert verify_saml_response(saml_good_xml(), saml_sp(), saml_idp(),
+    assert saml_verify(saml_good_xml(),
         saml_pending(), NOW + 3600, 60) is .Err(m) && m.contains("expired")
 }
 
@@ -664,4 +693,2611 @@ test "xml parser strictness" {
         && (xml_attr(v, "x") ?? "") == "\"q\""
     assert xml_escape("<a href=\"x\">&'</a>")
         == "&lt;a href=&quot;x&quot;&gt;&amp;&apos;&lt;/a&gt;"
+}
+
+// ---------- hardening regressions (swarm SSO/SAML lanes) ----------
+
+fn swap_all(s: str, from: str, to: str) -> str {
+    let out = ""
+    let rest = s.clone()
+    loop {
+        let found = (try rest.find(from)).ok()
+        if found is .None {
+            out.push(rest)
+            break
+        }
+        let i = found ?? 0
+        out.push(rest[0..i])
+        out.push(to)
+        rest = rest[i + from.len()..rest.len()].clone()
+    }
+    out
+}
+
+test "scim client decode refuses readonly and unknown" {
+    assert scim_user_decode_client("{\"userName\":\"a\",\"groups\":[{\"value\":\"admins\"}]}") is .Err(_)
+    assert scim_user_decode_client("{\"userName\":\"a\",\"id\":\"chosen\"}") is .Err(_)
+    assert scim_user_decode_client("{\"userName\":\"a\",\"meta\":{\"version\":\"x\"}}") is .Err(_)
+    assert scim_user_decode_client("{\"userName\":\"a\",\"active\":false}") is .Ok(_)
+    assert scim_group_decode_client("{\"displayName\":\"G\",\"id\":\"chosen\"}") is .Err(_)
+    assert scim_group_decode_client("{\"displayName\":\"G\",\"meta\":{}}") is .Err(_)
+    assert scim_group_decode_client("{\"displayName\":\"G\"}") is .Ok(_)
+    // Unknown attributes are explicit errors, never dropped.
+    assert scim_user_decode("{\"userName\":\"a\",\"isAdmin\":true}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a\",\"urn:example:ext\":{\"role\":\"admin\"}}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a\",\"meta\":{\"tenant\":\"b\"}}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a\",\"name\":{\"role\":\"admin\"}}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a\",\"emails\":[{\"value\":\"a@example.com\",\"role\":\"admin\"}]}") is .Err(_)
+    assert scim_group_decode("{\"displayName\":\"G\",\"tenant\":\"b\"}") is .Err(_)
+}
+
+test "scim safe refs and tenant scope" {
+    let proto_relative = demo_user()
+    proto_relative.meta.location = "//evil.example.com/v2/Users/1"
+    assert scim_user_encode(proto_relative) is .Err(_)
+    let js_ref = demo_user()
+    js_ref.groups.push(ScimMultiValue {
+        value: "g1", display: "", kind: "",
+        ref_url: "javascript:alert(1)", primary: false })
+    assert scim_user_encode(js_ref) is .Err(_)
+    let relative = demo_user()
+    relative.meta.location = "/v2/Users/1"
+    assert scim_user_encode(relative) is .Ok(_)
+    let bad_member = demo_group()
+    bad_member.members[0].ref_url = "http://evil.example.com/Users/1"
+    assert scim_group_encode(bad_member) is .Err(_)
+    // Tenant-scoped keys and filter evaluation.
+    assert scim_user_tenant_key("tenant-a", demo_user()) is .Ok(_)
+    assert scim_user_tenant_key("tenant-b", demo_user()) is .Err(_)
+    assert scim_user_tenant_key("", demo_user()) is .Err(_)
+    let unscoped = ScimUser.new("bjensen@example.com")
+    assert scim_user_tenant_key("tenant-a", unscoped) is .Err(_)
+    assert scim_group_tenant_key("tenant-b", demo_group()) is .Err(_)
+    let filter = filter_ok("userName eq \"bjensen@example.com\"")
+    assert scim_filter_matches_user_in_tenant(filter, demo_user(), "tenant-a")
+    assert !scim_filter_matches_user_in_tenant(filter, demo_user(), "tenant-b")
+    assert !scim_filter_matches_user_in_tenant(filter, demo_user(), "")
+    assert !scim_filter_matches_group_in_tenant(
+        filter_ok("displayName pr"), demo_group(), "tenant-b")
+}
+
+test "scim patch path and value hardening" {
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    assert scim_patch_decode("${head}{\"op\":\"add\",\"path\":\"groups\",\"value\":[{\"value\":\"admins\"}]}]}") is .Err(_)
+    assert scim_patch_decode("${head}{\"op\":\"replace\",\"path\":\"password\",\"value\":\"x\"}]}") is .Err(_)
+    assert scim_patch_decode("${head}{\"op\":\"replace\",\"path\":\"id\",\"value\":\"chosen\"}]}") is .Err(_)
+    assert scim_patch_decode("${head}{\"op\":\"replace\",\"path\":\"meta.version\",\"value\":\"x\"}]}") is .Err(_)
+    assert scim_patch_decode("${head}{\"op\":\"remove\",\"path\":\"groups\"}]}") is .Err(_)
+    assert scim_patch_decode("${head}{\"op\":\"replace\",\"path\":\"urn:ietf:params:scim:schemas:core:2.0:User:password\",\"value\":\"x\"}]}") is .Err(_)
+    assert scim_patch_decode("${head}{\"op\":\"add\",\"value\":{\"groups\":[{\"value\":\"admins\"}]}}]}") is .Err(_)
+    assert scim_patch_decode("${head}{\"op\":\"add\",\"value\":{\"password\":\"x\"}}]}") is .Err(_)
+    assert scim_patch_decode("${head}{\"op\":\"add\",\"path\":\"name\",\"value\":{\"givenName\":\"a\",\"givenName\":\"b\"}}]}") is .Err(_)
+    assert scim_patch_decode("${head}{\"op\":\"remove\",\"path\":\"emails[foo]\"}]}") is .Err(_)
+    assert scim_patch_decode("${head}{\"op\":\"replace\",\"path\":\"name.givenName\",\"value\":\"Babs\"}]}") is .Ok(_)
+    assert scim_patch_decode("${head}{\"op\":\"add\",\"value\":{\"active\":false}}]}") is .Ok(_)
+}
+
+test "saml pending relaystate and freshness" {
+    let good = saml_good_xml()
+    let empty_id = saml_pending()
+    empty_id.request_id = ""
+    assert saml_verify(good,
+        empty_id, NOW + 60, 60) is .Err(m) && m.contains("pending")
+    let other_tenant = saml_pending()
+    other_tenant.tenant_id = "tenant-b"
+    assert saml_verify(good,
+        other_tenant, NOW + 60, 60) is .Err(m) && m.contains("tenant")
+    let far_expiry = saml_pending()
+    far_expiry.expires_at = NOW + 7200
+    assert saml_verify(good,
+        far_expiry, NOW + 60, 60) is .Err(m) && m.contains("lifetime")
+    let relay_pending = saml_pending()
+    relay_pending.relay_state = "relay-1"
+    // Absent and empty presentation both refuse a token pending.
+    assert verify_saml_response(good, saml_sp(), saml_idp(),
+        relay_pending, .None, SESSION_HASH, NOW + 60, 60)
+        is .Err(m) && m.contains("RelayState")
+    assert verify_saml_response(good, saml_sp(), saml_idp(),
+        relay_pending, .Some("relay-2"), SESSION_HASH, NOW + 60, 60)
+        is .Err(m) && m.contains("RelayState")
+    assert verify_saml_response(good, saml_sp(), saml_idp(),
+        relay_pending, .Some(""), SESSION_HASH, NOW + 60, 60)
+        is .Err(_)
+    // Correct RelayState reaches the fail-closed boundary.
+    assert saml_verify(good, relay_pending, NOW + 60, 60)
+        is .Err(m) && m.contains("not implemented")
+    // Stale IssueInstant, over-long Conditions, stale AuthnInstant,
+    // wrong NameID format.
+    let stale = swap_all(good, "IssueInstant=\"2030-01-01T00:00:00Z\"",
+        "IssueInstant=\"2029-12-31T00:00:00Z\"")
+    assert saml_verify(stale,
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("IssueInstant")
+    let long_conditions = saml_response_xml(
+        saml_good_signature(), "https://idp.example.com/entity",
+        "https://app.example.com/saml/acs", "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+        "https://app.example.com/saml", "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success", "2040-01-01T00:00:00Z")
+    assert saml_verify(long_conditions,
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("too long")
+    let stale_authn = swap_all(good,
+        "AuthnInstant=\"2029-12-31T23:59:00Z\"",
+        "AuthnInstant=\"2029-12-31T00:00:00Z\"")
+    assert saml_verify(stale_authn,
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("too old")
+    let wrong_format = swap_all(good,
+        "nameid-format:emailAddress", "nameid-format:persistent")
+    assert saml_verify(wrong_format,
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("NameID format")
+    // AudienceRestriction AND semantics.
+    let two_restrictions = swap_all(good, "</saml:AudienceRestriction>",
+        "</saml:AudienceRestriction><saml:AudienceRestriction><saml:Audience>https://other.example.com/saml</saml:Audience></saml:AudienceRestriction>")
+    assert saml_verify(two_restrictions,
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("audience")
+}
+
+test "saml namespace wrapping and duplicate refusals" {
+    let good = saml_good_xml()
+    let evil_assertion = swap_all(good,
+        "urn:oasis:names:tc:SAML:2.0:assertion", "urn:evil:assertion")
+    assert parse_saml_response_unverified(evil_assertion) is .Err(_)
+    let evil_protocol = swap_all(good,
+        "urn:oasis:names:tc:SAML:2.0:protocol", "urn:evil:protocol")
+    assert parse_saml_response_unverified(evil_protocol) is .Err(_)
+    let evil_signature = swap_all(good,
+        "http://www.w3.org/2000/09/xmldsig#", "urn:evil:dsig")
+    assert parse_saml_response_unverified(evil_signature) is .Err(_)
+    let advice = swap_all(good, "</saml:Assertion>",
+        "<saml:Advice><saml:AssertionIDRef>_x</saml:AssertionIDRef></saml:Advice></saml:Assertion>")
+    assert parse_saml_response_unverified(advice) is .Err(_)
+    let dup_id = swap_all(good, "ID=\"_assert1\"", "ID=\"_resp1\"")
+    assert parse_saml_response_unverified(dup_id) is .Err(m)
+        && m.contains("duplicate element ID")
+    let dup_attr = swap_all(good, "</saml:AttributeStatement>",
+        "<saml:Attribute Name=\"groups\"><saml:AttributeValue>users</saml:AttributeValue></saml:Attribute></saml:AttributeStatement>")
+    assert parse_saml_response_unverified(dup_attr) is .Err(m)
+        && m.contains("duplicate attribute")
+    let nested_value = swap_all(good,
+        "<saml:AttributeValue>admins</saml:AttributeValue>",
+        "<saml:AttributeValue><saml:AttributeValue>admins</saml:AttributeValue></saml:AttributeValue>")
+    assert parse_saml_response_unverified(nested_value) is .Err(_)
+    let nested_audience = swap_all(good,
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        "<saml:Audience><x>https://app.example.com/saml</x></saml:Audience>")
+    assert parse_saml_response_unverified(nested_audience) is .Err(_)
+    assert xml_parse_document("<a xmlns:p=\"urn:x\" xmlns:q=\"urn:x\" p:ID=\"1\" q:ID=\"2\"/>") is .Err(_)
+    assert xml_parse_document("<p:a/>") is .Err(_)
+    assert xml_parse_document("<?xmlfoo?><a/>") is .Err(_)
+    assert xml_parse_document("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>") is .Err(_)
+    assert xml_parse_document("<?xml version=\"1.1\"?><a/>") is .Err(_)
+    assert xml_parse_document("<?xml version=\"1.0\" encoding=\"UTF-8\"?><a/>") is .Ok(_)
+    let big = "<root>"
+    let i: u64 = 0
+    loop {
+        if i >= 100 { break }
+        big.push("<p>")
+        let j: u64 = 0
+        loop {
+            if j >= 50 { break }
+            big.push("<a/>")
+            j = j + 1
+        }
+        big.push("</p>")
+        i = i + 1
+    }
+    big.push("</root>")
+    assert xml_parse_document(big) is .Err(m) && m.contains("too many elements")
+}
+
+test "saml signature shape narrow policy" {
+    let parsed = match parse_saml_response_unverified(saml_good_xml()) {
+        .Ok(v) => v,
+        .Err(_) => SamlResponse {
+                id: "", issue_instant: 0, destination: .None,
+                in_response_to: .None, issuer: "", status_code: "",
+                sub_status_code: .None, assertion_id: "",
+                assertion_issue_instant: 0, assertion_issuer: "",
+                name_id: "", name_id_format: .None,
+                name_qualifier: .None, sp_name_qualifier: .None,
+                sp_provided_id: .None, session_index: .None,
+                session_not_on_or_after: .None, subject_address: .None,
+                authn_instant: 0, authn_context_class_ref: .None,
+                conditions_not_before: 0, conditions_not_on_or_after: 0,
+                audiences: Vec.new<str>(),
+                audience_restrictions: Vec.new<Vec<str>>(),
+                recipient: "", subject_not_before: .None,
+                subject_not_on_or_after: 0, subject_in_response_to: .None,
+                attributes: Vec.new<SamlAttribute>(),
+                response_signature_present: false,
+                assertion_signature_present: false,
+                signatures: Vec.new<SamlSignatureInfo>(),
+            },
+    }
+    let response_only = parsed
+    response_only.signatures[0].scope = "response"
+    assert saml_signature_presence(response_only) is .Err(m)
+        && m.contains("assertion carries no signature")
+    let empty_ref = parsed
+    empty_ref.signatures[0].reference_uri = ""
+    assert saml_signature_presence(empty_ref) is .Err(_)
+    let reversed = parsed
+    reversed.signatures[0].transforms = [
+        "http://www.w3.org/2001/10/xml-exc-c14n#",
+        "http://www.w3.org/2000/09/xmldsig#enveloped-signature"]
+    assert saml_signature_presence(reversed) is .Err(m)
+        && m.contains("transforms")
+    let inclusive = parsed
+    inclusive.signatures[0].canonicalization_method =
+        "http://www.w3.org/TR/2001/REC-xml-c14n-20010315"
+    assert saml_signature_presence(inclusive) is .Err(_)
+}
+
+test "saml authn request options and tenant propagation" {
+    let plain = saml_authn_request_xml(
+        saml_sp(), saml_idp(), "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", NOW, false, false)
+    assert plain is .Ok(v) && v.contains("AllowCreate=\"false\"")
+    let opted = saml_authn_request_xml_with_options(
+        saml_sp(), saml_idp(), "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", NOW, false, false, true,
+        "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport")
+    assert opted is .Ok(v) && v.contains("AllowCreate=\"true\"")
+        && v.contains("RequestedAuthnContext")
+    let begun = saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+        NOW, 600, "relay-1", SESSION_HASH, false, false)
+    assert begun is .Ok(v) && v.tenant_id == "tenant-a"
+    let req = match begun { .Ok(v) => v, .Err(_) => SamlAuthnRequest {
+        tenant_id: "", idp_entity_id: "", sp_entity_id: "",
+        acs_url: "", id: "", xml: "", post_form_html: "",
+        relay_state: "", browser_session_hash: "",
+        force_authn: false, created_at: 0, expires_at: 0 } }
+    assert saml_pending_from_request(req).tenant_id == "tenant-a"
+    let no_tenant = saml_sp()
+    no_tenant.tenant_id = ""
+    assert saml_begin_authn_request(no_tenant, saml_idp(), ent(11),
+        NOW, 600, "relay-1", SESSION_HASH, false, false) is .Err(_)
+}
+
+// ---------- differential review regressions ----------
+
+test "differential saml namespace audience relay refusals" {
+    let good = saml_good_xml()
+    // Foreign-namespace Audience must not satisfy the SP check,
+    // and AudienceRestriction holds Audience elements only.
+    let evil_aud = swap_all(good,
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        "<evil:Audience xmlns:evil=\"urn:evil\">https://app.example.com/saml</evil:Audience>")
+    assert parse_saml_response_unverified(evil_aud) is .Err(_)
+    let extra_restriction = swap_all(good, "</saml:AudienceRestriction>",
+        "<evil:Foo xmlns:evil=\"urn:evil\"/></saml:AudienceRestriction>")
+    assert parse_saml_response_unverified(extra_restriction) is .Err(_)
+    let ws_audience = swap_all(good,
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        "<saml:Audience> https://app.example.com/saml </saml:Audience>")
+    assert parse_saml_response_unverified(ws_audience) is .Err(_)
+    // Foreign AuthnContextClassRef, nested SCD element.
+    let evil_ctx = swap_all(swap_all(good,
+        "<saml:AuthnContextClassRef>",
+        "<evil:AuthnContextClassRef xmlns:evil=\"urn:evil\">"),
+        "</saml:AuthnContextClassRef>", "</evil:AuthnContextClassRef>")
+    assert parse_saml_response_unverified(evil_ctx) is .Err(_)
+    let scd_child = swap_all(good,
+        "InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></saml:SubjectConfirmation>",
+        "InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Assertion ID=\"_evil1\"/></saml:SubjectConfirmationData></saml:SubjectConfirmation>")
+    assert parse_saml_response_unverified(scd_child) is .Err(_)
+    // Empty IDs with Reference "#" and xml:id shadow.
+    let empty_ids = swap_all(swap_all(swap_all(good,
+        "ID=\"_resp1\"", "ID=\"\""), "ID=\"_assert1\"", "ID=\"\""),
+        "URI=\"#_assert1\"", "URI=\"#\"")
+    assert parse_saml_response_unverified(empty_ids) is .Err(_)
+    let shadow = swap_all(good, "<saml:Assertion ID=\"_assert1\"",
+        "<saml:Assertion ID=\"_assert1\" xml:id=\"_evil\"")
+    assert parse_saml_response_unverified(shadow) is .Err(_)
+    let bad_id = swap_all(good, "ID=\"_assert1\"", "ID=\"1assert\"")
+    assert parse_saml_response_unverified(bad_id) is .Err(_)
+    // NameID edge whitespace must not collapse identities.
+    let ws_name = swap_all(good, ">user@example.com</saml:NameID>",
+        "> user@example.com </saml:NameID>")
+    assert parse_saml_response_unverified(ws_name) is .Err(_)
+    // xsi:nil attribute value is not an empty string.
+    let nil_value = swap_all(good,
+        "<saml:AttributeValue>admins</saml:AttributeValue>",
+        "<saml:AttributeValue xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:nil=\"true\"/>")
+    assert parse_saml_response_unverified(nil_value) is .Err(_)
+    // Parser differentials.
+    assert xml_parse_document("<a x=\"1\"y=\"2\"/>") is .Err(_)
+    assert xml_parse_document("<a>&#X41;</a>") is .Err(_)
+    assert xml_parse_document("<a:b:c xmlns:a=\"urn:x\"/>") is .Err(_)
+    assert xml_parse_document("<a xmlns:b:c=\"urn:x\"/>") is .Err(_)
+    assert xml_parse_document("<a>]]></a>") is .Err(_)
+    assert xml_parse_document("<a x=\"p\tq\"/>") is .Ok(v)
+        && (xml_attr(v, "x") ?? "") == "p q"
+    // Signature shape: extra SignedInfo child, Transform child,
+    // Reference Type, short DigestValue for sha256.
+    let sig_extra = swap_all(saml_good_signature(),
+        "</ds:SignedInfo>", "<ds:Foo/></ds:SignedInfo>")
+    assert parse_saml_response_unverified(
+        saml_xml_with_signature(sig_extra)) is .Err(_)
+    let sig_transform_child = swap_all(saml_good_signature(),
+        "enveloped-signature\"/>",
+        "enveloped-signature\"><ds:XPath>evil</ds:XPath></ds:Transform>")
+    assert parse_saml_response_unverified(
+        saml_xml_with_signature(sig_transform_child)) is .Err(_)
+    let sig_ref_type = swap_all(saml_good_signature(),
+        "<ds:Reference URI=",
+        "<ds:Reference Type=\"http://www.w3.org/2000/09/xmldsig#Manifest\" URI=")
+    assert parse_saml_response_unverified(
+        saml_xml_with_signature(sig_ref_type)) is .Err(_)
+    let short_digest = swap_all(good,
+        "<ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue>",
+        "<ds:DigestValue>aGVsbG8=</ds:DigestValue>")
+    let parsed_short = parse_saml_response_unverified(short_digest)
+    assert parsed_short is .Ok(v)
+        && saml_signature_presence(v) is .Err(m)
+        && m.contains("DigestValue length")
+    // RelayState is opaque, never a URL; generated form works.
+    assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+        NOW, 600, "https://evil.example.com/phish", SESSION_HASH, false, false) is .Err(_)
+    assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+        NOW, 600, "//evil.example.com/phish", SESSION_HASH, false, false) is .Err(_)
+    assert saml_relay_state_from_entropy(ent(11)) is .Ok(v)
+        && v.len() == 43
+    // Pending flow binding: another IdP/SP/ACS, expiry boundary.
+    let other_idp = saml_pending()
+    other_idp.idp_entity_id = "https://other-idp.example.com/entity"
+    assert saml_verify(good,
+        other_idp, NOW + 60, 60) is .Err(m) && m.contains("flow")
+    let other_sp = saml_pending()
+    other_sp.sp_entity_id = "https://other.example.com/saml"
+    assert saml_verify(good,
+        other_sp, NOW + 60, 60) is .Err(m) && m.contains("flow")
+    let boundary = saml_pending()
+    boundary.expires_at = NOW + 60
+    assert saml_verify(good,
+        boundary, NOW + 60, 60) is .Err(m) && m.contains("expired")
+}
+
+test "differential scim tenant patch case refusals" {
+    // Case-variant duplicates refused; case-variant known field
+    // honoured, not silently dropped.
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"USERNAME\":\"victim\"}") is .Err(_)
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"ACTIVE\":false}") is .Ok(v)
+        && v.has_active && !v.active
+    assert scim_user_decode(
+        "{\"username\":\"a@example.com\"}") is .Ok(v)
+        && v.user_name == "a@example.com"
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"externalId\":\"x\\nvictim\"}") is .Err(_)
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    // ReadOnly/credential names refused as sub-attributes and in
+    // value-path tails and value filters, not only as roots.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"emails[type eq \\\"work\\\"].password\",\"value\":\"x\"}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"name.groups\",\"value\":[]}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"remove\",\"path\":\"emails[password eq \\\"x\\\"]\"}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"userName\":\"a\",\"USERNAME\":\"victim\"}}]}")
+        is .Err(_)
+    // Foreign schema URN must not address core attributes.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"urn:evil:User:active\",\"value\":false}]}")
+        is .Err(_)
+    assert scim_filter_parse("urn:evil:User:userName eq \"a\"") is .Err(_)
+    assert !scim_filter_matches_user(
+        filter_ok("urn:ietf:params:scim:schemas:core:2.0:Group:displayName eq \"Barbara Jensen\""),
+        demo_user())
+    assert scim_filter_matches_group(
+        filter_ok("urn:ietf:params:scim:schemas:core:2.0:Group:displayName co \"guides\""),
+        demo_group())
+    // Unknown keys in protocol messages are refused, not ignored.
+    assert scim_patch_decode(
+        "{\"Operations\":[{\"op\":\"add\",\"path\":\"active\",\"value\":true,\"tenantId\":\"victim\"}]}")
+        is .Err(_)
+    assert scim_list_decode(
+        "{\"totalResults\":0,\"tenantId\":\"victim\"}") is .Err(_)
+    assert scim_error_decode(
+        "{\"status\":\"400\",\"tenantId\":\"victim\"}") is .Err(_)
+}
+
+test "differential round2 namespace wrapping relay refusals" {
+    let good = saml_good_xml()
+    // xml:id through an alias prefix bound to the XML namespace:
+    // expanded name is {XML_NS}id even though the qname is a:id.
+    let alias_id = swap_all(good, "<saml:Assertion ID=\"_assert1\"",
+        "<saml:Assertion ID=\"_assert1\" xmlns:a=\"http://www.w3.org/XML/1998/namespace\" a:id=\"_evil\"")
+    assert parse_saml_response_unverified(alias_id) is .Err(_)
+    // No prefix or default namespace may bind to the XML namespace.
+    assert xml_parse_document("<a xmlns:p=\"http://www.w3.org/XML/1998/namespace\" p:id=\"x\"/>") is .Err(_)
+    assert xml_parse_document("<a xmlns=\"http://www.w3.org/XML/1998/namespace\"/>") is .Err(_)
+    // A second Assertion nested in StatusMessage is wrapping,
+    // even though Status itself is an allowed child.
+    let nested_assertion = swap_all(good,
+        "Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status>",
+        "Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"><samlp:StatusMessage><saml:Assertion ID=\"_evil1\" Version=\"2.0\"><saml:Issuer>https://evil.example.com</saml:Issuer></saml:Assertion></samlp:StatusMessage></samlp:StatusCode></samlp:Status>")
+    assert parse_saml_response_unverified(nested_assertion) is .Err(_)
+    // Assertion/Signature smuggled inside ds:KeyInfo.
+    let keyinfo_assertion = swap_all(saml_good_signature(),
+        "</ds:Signature>",
+        "<ds:KeyInfo><ds:Assertion ID=\"_evil2\"/></ds:KeyInfo></ds:Signature>")
+    assert parse_saml_response_unverified(
+        saml_xml_with_signature(keyinfo_assertion)) is .Err(_)
+    let keyinfo_signature = swap_all(saml_good_signature(),
+        "</ds:Signature>",
+        "<ds:KeyInfo><ds:Signature ID=\"_evil3\"/></ds:KeyInfo></ds:Signature>")
+    assert parse_saml_response_unverified(
+        saml_xml_with_signature(keyinfo_signature)) is .Err(_)
+    // Namespaced shadow of a security attribute.
+    let shadow_destination = swap_all(good, "<samlp:Response ",
+        "<samlp:Response xmlns:p=\"urn:oasis:names:tc:SAML:2.0:protocol\" p:Destination=\"https://evil.example.com/acs\" ")
+    assert parse_saml_response_unverified(shadow_destination) is .Err(_)
+    // NameID scoped to another issuer, Issuer in a non-entity format.
+    let qualified_name = swap_all(good, "<saml:NameID Format=",
+        "<saml:NameID NameQualifier=\"https://evil.example.com/entity\" Format=")
+    assert parse_saml_response_unverified(qualified_name) is .Err(_)
+    let issuer_format = swap_all(good, "<saml:Issuer>",
+        "<saml:Issuer Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">")
+    assert parse_saml_response_unverified(issuer_format) is .Err(_)
+    // Attribute values are identity data: edge whitespace must
+    // not collapse " admins " into the admins group, and a
+    // case-variant attribute name is the same attribute.
+    let ws_group = swap_all(good,
+        "<saml:AttributeValue>admins</saml:AttributeValue>",
+        "<saml:AttributeValue> admins </saml:AttributeValue>")
+    assert parse_saml_response_unverified(ws_group) is .Err(_)
+    let case_group = swap_all(good, "</saml:AttributeStatement>",
+        "<saml:Attribute Name=\"Groups\"><saml:AttributeValue>users</saml:AttributeValue></saml:Attribute></saml:AttributeStatement>")
+    assert parse_saml_response_unverified(case_group) is .Err(_)
+    // Response children out of schema order (Status before Issuer).
+    let reordered = swap_all(swap_all(good,
+        "<saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status>",
+        "<samlp:Status>"),
+        "</samlp:Status><saml:Assertion",
+        "</samlp:Status><saml:Issuer>https://idp.example.com/entity</saml:Issuer><saml:Assertion")
+    assert parse_saml_response_unverified(reordered) is .Err(_)
+    // XML declaration differentials and non-XML characters.
+    assert xml_parse_document("<?xml version=\"1.0\" version=\"1.0\"?><a/>") is .Err(_)
+    assert xml_parse_document("<?xml encoding=\"utf-8\" version=\"1.0\"?><a/>") is .Err(_)
+    assert xml_parse_document("<a>&#xFFFE;</a>") is .Err(_)
+    // RelayState: whitespace/percent/scheme smuggling is not opaque.
+    let relays: Vec<str> = [
+        " //evil.example.com/phish",
+        " javascript:alert(1)",
+        "/%2fevil.example.com/phish",
+        "%2f%2fevil.example.com/phish",
+        "/%5cevil.example.com/phish",
+        "relay state",
+        "relay#fragment",
+        "relay?next=/dashboard",
+        "relay;param",
+        "a//evil.example.com",
+    ]
+    let ri: u64 = 0
+    loop {
+        if ri >= relays.len() { break }
+        assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+            NOW, 600, relays[ri], SESSION_HASH, false, false) is .Err(_)
+        ri = ri + 1
+    }
+    // Opaque token shapes still work.
+    assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+        NOW, 600, "relay-1_2.3~x", SESSION_HASH, false, false) is .Ok(_)
+}
+
+test "differential round2 scim patch list identity refusals" {
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    // Path spelling variants must not slip past the root refusal:
+    // a downstream applier that trims or tokenizes differently
+    // would still land on groups/password.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"groups \",\"value\":[]}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\" groups\",\"value\":[]}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"groups/admins\",\"value\":[]}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"password \",\"value\":\"x\"}] }") is .Err(_)
+    // Refused names deeper than the first sub-attribute segment.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"emails[type eq \\\"work\\\"].value.password\",\"value\":\"x\"}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"remove\",\"path\":\"emails[value.password eq \\\"x\\\"]\"}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"remove\",\"path\":\"emails[name.groups eq \\\"x\\\"]\"}] }") is .Err(_)
+    // Pathless keys: foreign URN, dotted sub-attribute, and
+    // trailing-space spellings of refused attributes.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"urn:evil:User:groups\":[{\"value\":\"admins\"}]}}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name.groups\":[{\"value\":\"admins\"}]}}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"groups \":[{\"value\":\"admins\"}]}}] }") is .Err(_)
+    // Refused keys nested inside a patch value object/array.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"name\",\"value\":{\"givenName\":\"a\",\"password\":\"x\"}}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"path\":\"emails\",\"value\":[{\"value\":\"a@example.com\",\"id\":\"chosen\"}]}] }") is .Err(_)
+    // Value type confusion on known attributes.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"active\",\"value\":\"false\"}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"userName\",\"value\":42}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"emails\",\"value\":\"a@example.com\"}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"active\":\"false\"}}] }") is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"active\",\"value\":false}] }") is .Ok(_)
+    // ListResponse resources: nested duplicate keys and a
+    // password carried verbatim to a client are refused.
+    let dup_resource = ScimListResponse {
+        total_results: 1, start_index: 1, items_per_page: 1,
+        resources: ["{\"userName\":\"a\",\"name\":{\"givenName\":\"a\",\"givenName\":\"b\"}}"],
+        next_cursor: "", previous_cursor: "",
+    }
+    assert scim_list_encode(dup_resource) is .Err(_)
+    let password_resource = ScimListResponse {
+        total_results: 1, start_index: 1, items_per_page: 1,
+        resources: ["{\"userName\":\"a\",\"password\":\"s3cret\"}"],
+        next_cursor: "", previous_cursor: "",
+    }
+    assert scim_list_encode(password_resource) is .Err(_)
+    // Duplicate membership/identity values and self-membership.
+    assert scim_group_decode(
+        "{\"displayName\":\"G\",\"members\":[{\"value\":\"u1\"},{\"value\":\"U1\"}]}") is .Err(_)
+    assert scim_group_decode(
+        "{\"displayName\":\"G\",\"id\":\"g1\",\"members\":[{\"value\":\"g1\",\"type\":\"Group\"}]}") is .Err(_)
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"emails\":[{\"value\":\"a@example.com\"},{\"value\":\"A@example.com\"}]}") is .Err(_)
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"groups\":[{\"value\":\"admins\"},{\"value\":\"ADMINS\"}]}") is .Err(_)
+    // Email shape: exactly one @, sane local/domain edges.
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"emails\":[{\"value\":\"victim@example.com@evil.example.com\"}]}") is .Err(_)
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"emails\":[{\"value\":\"a@.example.com\"}]}") is .Err(_)
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"emails\":[{\"value\":\".a@example.com\"}]}") is .Err(_)
+    // Unicode-space identity smuggling (NBSP via JSON escape).
+    assert scim_user_decode(
+        "{\"userName\":\"\\u00a0admin\"}") is .Err(_)
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"externalId\":\"\\u00a0victim\"}") is .Err(_)
+    // Percent-encoded protocol-relative reference.
+    let encoded_ref = demo_user()
+    encoded_ref.meta.location = "/%2f%2fevil.example.com/v2/Users/1"
+    assert scim_user_encode(encoded_ref) is .Err(_)
+    // Duplicate schema URNs.
+    assert scim_user_decode(
+        "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\",\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"userName\":\"a\"}") is .Err(_)
+}
+
+test "differential round2 legit shapes and typed values" {
+    let good = saml_good_xml()
+    // AttributeStatement before AuthnStatement is schema-valid
+    // (statements are a repeated choice), so it still parses.
+    let authn_block = "<saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement>"
+    let attr_block = "<saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement>"
+    let statements_swapped = swap_all(swap_all(swap_all(good,
+        authn_block, "@@STATEMENT@@"), attr_block, authn_block),
+        "@@STATEMENT@@", attr_block)
+    assert parse_saml_response_unverified(statements_swapped) is .Ok(_)
+    // xsi:type xs:string is the plain string; xs:boolean is not.
+    let typed_string = swap_all(good,
+        "<saml:AttributeValue>admins</saml:AttributeValue>",
+        "<saml:AttributeValue xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xsi:type=\"xs:string\">admins</saml:AttributeValue>")
+    assert parse_saml_response_unverified(typed_string) is .Ok(_)
+    let typed_bool = swap_all(good,
+        "<saml:AttributeValue>admins</saml:AttributeValue>",
+        "<saml:AttributeValue xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xsi:type=\"xs:boolean\">true</saml:AttributeValue>")
+    assert parse_saml_response_unverified(typed_bool) is .Err(_)
+    // NameQualifier equal to the issuer is the same scope.
+    let qualified_ok = swap_all(good, "<saml:NameID Format=",
+        "<saml:NameID NameQualifier=\"https://idp.example.com/entity\" Format=")
+    assert parse_saml_response_unverified(qualified_ok) is .Ok(_)
+    // SPProvidedID is exposed for the identity key, not dropped.
+    let sp_provided = swap_all(good, "<saml:NameID Format=",
+        "<saml:NameID SPProvidedID=\"alias-1\" Format=")
+    assert parse_saml_response_unverified(sp_provided) is .Ok(v)
+        && (v.sp_provided_id ?? "") == "alias-1"
+    // SCIM: same mailbox under two types is legitimate.
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"emails\":[{\"value\":\"a@example.com\",\"type\":\"work\"},{\"value\":\"a@example.com\",\"type\":\"home\"}]}") is .Ok(_)
+    // Extension URN patch key naming no core attribute passes;
+    // one naming a core attribute does not.
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber\":\"123\"}}] }") is .Ok(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"urn:evil:User:active\":true}}] }") is .Err(_)
+}
+
+// ---------- differential review round 3 ----------
+// Comment/CDATA/PI/entity smuggling, Reference URI variants,
+// xml:base, KeyInfo external references, container text,
+// fractional-second time boundaries, identity format
+// characters, ignored session/address restrictions, SCIM
+// filter operator/type injection, pagination integrity, and
+// ETag grammar. Each assert states the secure expectation.
+
+fn replace_once(s: str, from: str, to: str) -> str {
+    let idx = (try s.find(from)).ok()
+    if idx is .None { return s.clone() }
+    let i = idx ?? 0
+    "${s[0..i]}${to}${s[i + from.len()..s.len()]}"
+}
+
+test "differential round3 xml comment cdata pi entity smuggling" {
+    let good = saml_good_xml()
+    // Comment splitting the NameID identity.
+    assert parse_saml_response_unverified(replace_once(good,
+        "user@example.com</saml:NameID>",
+        "user<!--x-->@example.com</saml:NameID>")) is .Err(_)
+    // CDATA carrying the Audience.
+    assert parse_saml_response_unverified(replace_once(good,
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        "<saml:Audience><![CDATA[https://app.example.com/saml]]></saml:Audience>")) is .Err(_)
+    // PI inside the Assertion.
+    assert parse_saml_response_unverified(replace_once(good,
+        "<saml:Subject>",
+        "<?evil data?><saml:Subject>")) is .Err(_)
+    // Comment before the root, PI before the root.
+    assert parse_saml_response_unverified("<!--x-->${good}") is .Err(_)
+    assert parse_saml_response_unverified(
+        "<?xml-stylesheet type=\"text/xsl\" href=\"evil\"?>${good}") is .Err(_)
+    // CDATA in DigestValue, comment between SignedInfo children.
+    assert parse_saml_response_unverified(replace_once(good,
+        "<ds:DigestValue>AAAA",
+        "<ds:DigestValue><![CDATA[AAAA")) is .Err(_)
+    assert parse_saml_response_unverified(replace_once(good,
+        "/><ds:SignatureMethod",
+        "/><!--x--><ds:SignatureMethod")) is .Err(_)
+    // DOCTYPE with internal entity (expansion / XXE shape).
+    assert parse_saml_response_unverified(
+        "<!DOCTYPE r [<!ENTITY x \"y\">]>${good}") is .Err(_)
+    assert xml_parse_document("<a>&lol9;</a>") is .Err(_)
+    assert xml_parse_document("<a>&#xD800;</a>") is .Err(_)
+    assert xml_parse_document("<a>&#0;</a>") is .Err(_)
+    // One UTF-8 BOM is an encoding signature and parses; a
+    // second BOM is content and does not.
+    assert xml_parse_document("\u{feff}<a/>") is .Ok(_)
+    assert xml_parse_document("\u{feff}\u{feff}<a/>") is .Err(_)
+    // Double-encoded markup stays literal text, never re-expands.
+    let dbl = parse_saml_response_unverified(replace_once(good,
+        ">user@example.com</saml:NameID>",
+        ">&#38;#60;script&#38;#62;</saml:NameID>"))
+    assert dbl is .Ok(v) && v.name_id == "&#60;script&#62;"
+}
+
+test "differential round3 signature reference uri variants" {
+    let variants: Vec<str> = ["", "#", "#_assert1 ", " #_assert1",
+        "%23_assert1", "#%5fassert1", "#_ASSERT1", "#_assert1#x",
+        "xpointer(id('_assert1'))",
+        "https://evil.example.com/x#_assert1", "#_assert1/..",
+        "##_assert1", "#_assert"]
+    let i: u64 = 0
+    loop {
+        if i >= variants.len() { break }
+        let xml = saml_xml_with_signature(saml_signature_xml(
+            "_assert1",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+            variants[i]))
+        let parsed = parse_saml_response_unverified(xml)
+        assert parsed is .Ok(v)
+            && saml_signature_presence(v) is .Err(_)
+        i = i + 1
+    }
+    // Missing URI attribute entirely.
+    let no_uri = replace_once(saml_good_xml(),
+        "<ds:Reference URI=\"#_assert1\">", "<ds:Reference>")
+    let parsed2 = parse_saml_response_unverified(no_uri)
+    assert parsed2 is .Ok(v) && saml_signature_presence(v) is .Err(_)
+    // Entity-encoded exact URI decodes to the same value.
+    let encoded = replace_once(saml_good_xml(),
+        "URI=\"#_assert1\"", "URI=\"&#35;_assert1\"")
+    let parsed3 = parse_saml_response_unverified(encoded)
+    assert parsed3 is .Ok(v) && saml_signature_presence(v) is .Ok(_)
+}
+
+test "differential round3 xml base keyinfo container text" {
+    let good = saml_good_xml()
+    // xml:base rebasing the fragment Reference.
+    assert parse_saml_response_unverified(replace_once(good,
+        "<saml:Assertion ID=",
+        "<saml:Assertion xml:base=\"https://evil.example.com/x.xml\" ID=")) is .Err(_)
+    assert parse_saml_response_unverified(replace_once(good,
+        "<ds:Reference URI=",
+        "<ds:Reference xml:base=\"https://evil.example.com/x.xml\" URI=")) is .Err(_)
+    // KeyInfo pointing at an external key (RetrievalMethod).
+    assert parse_saml_response_unverified(replace_once(good,
+        "</ds:SignatureValue></ds:Signature>",
+        "</ds:SignatureValue><ds:KeyInfo><ds:RetrievalMethod URI=\"https://evil.example.com/key\"/></ds:KeyInfo></ds:Signature>")) is .Err(_)
+    // A pinned-key KeyInfo shape and pretty-printing
+    // whitespace in containers stay legal.
+    assert parse_saml_response_unverified(replace_once(good,
+        "</ds:SignatureValue></ds:Signature>",
+        "</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>AAAA</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>")) is .Ok(_)
+    assert parse_saml_response_unverified(replace_once(good,
+        "<saml:Conditions NotBefore=",
+        "<saml:Conditions NotBefore=")) is .Ok(_)
+    // Non-whitespace text in element-only containers.
+    assert parse_saml_response_unverified(replace_once(good,
+        "\"><saml:AudienceRestriction>",
+        "\">junk<saml:AudienceRestriction>")) is .Err(_)
+    assert parse_saml_response_unverified(replace_once(good,
+        "<ds:SignedInfo><ds:CanonicalizationMethod",
+        "<ds:SignedInfo>junk<ds:CanonicalizationMethod")) is .Err(_)
+    assert parse_saml_response_unverified(replace_once(good,
+        "<saml:AttributeStatement><saml:Attribute",
+        "<saml:AttributeStatement>junk<saml:Attribute")) is .Err(_)
+}
+
+test "differential round3 conditions fractional time boundaries" {
+    // Zone offsets past +14:00 do not exist.
+    assert iso8601_parse("2030-01-01T14:00:00+14:00") is .Ok(_)
+    assert iso8601_parse("2030-01-01T14:59:00+14:59") is .Err(_)
+    // An all-zero fraction is exact and stays legal.
+    assert parse_saml_response_unverified(replace_once(saml_good_xml(),
+        "NotBefore=\"2030-01-01T00:00:00Z\"",
+        "NotBefore=\"2030-01-01T00:00:00.000Z\"")) is .Ok(_)
+
+    let good = saml_good_xml()
+    // NotBefore half a second in the future must not cover now.
+    let frac_nb = replace_once(good,
+        "NotBefore=\"2030-01-01T00:00:00Z\"",
+        "NotBefore=\"2030-01-01T00:00:00.999Z\"")
+    assert saml_verify(frac_nb,
+        saml_pending(), NOW, 0) is .Err(m)
+        && m.contains("fractional")
+    // AuthnInstant in the future by a fraction.
+    let frac_authn = replace_once(good,
+        "AuthnInstant=\"2029-12-31T23:59:00Z\"",
+        "AuthnInstant=\"2030-01-01T00:00:00.999Z\"")
+    assert saml_verify(frac_authn,
+        saml_pending(), NOW, 0) is .Err(m)
+        && m.contains("fractional")
+    // Exact expiry boundary: NOA == now - skew is expired.
+    let noa = saml_response_xml(saml_good_signature(),
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:01:00Z")
+    assert saml_verify(noa,
+        saml_pending(), NOW + 120, 60) is .Err(m)
+        && m.contains("conditions window")
+    // Success with a failure sub-status is contradictory.
+    let sub = replace_once(good,
+        "<samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/>",
+        "<samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:AuthnFailed\"/></samlp:StatusCode>")
+    assert saml_verify(sub,
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && !m.contains("not implemented")
+}
+
+test "differential round3 identity format chars session address" {
+    let good = saml_good_xml()
+    // Internal zero-width space in NameID / attribute value / name.
+    assert parse_saml_response_unverified(replace_once(good,
+        ">user@example.com</saml:NameID>",
+        ">us\u{200b}er@example.com</saml:NameID>")) is .Err(_)
+    assert parse_saml_response_unverified(replace_once(good,
+        "<saml:AttributeValue>admins</saml:AttributeValue>",
+        "<saml:AttributeValue>adm\u{200b}ins</saml:AttributeValue>")) is .Err(_)
+    assert parse_saml_response_unverified(replace_once(good,
+        "Name=\"groups\"",
+        "Name=\"groups\u{200b}\"")) is .Err(_)
+    // Bidi override inside NameID.
+    assert parse_saml_response_unverified(replace_once(good,
+        ">user@example.com</saml:NameID>",
+        ">user\u{202e}@example.com</saml:NameID>")) is .Err(_)
+    // C1 control (NEL) inside NameID.
+    assert parse_saml_response_unverified(replace_once(good,
+        ">user@example.com</saml:NameID>",
+        ">user\u{85}@example.com</saml:NameID>")) is .Err(_)
+    // Unknown Attribute NameFormat.
+    assert parse_saml_response_unverified(replace_once(good,
+        "<saml:Attribute Name=\"groups\">",
+        "<saml:Attribute Name=\"groups\" NameFormat=\"urn:evil:format\">")) is .Err(_)
+    // SessionNotOnOrAfter in the past must be honoured/refused.
+    let sess = replace_once(good,
+        "SessionIndex=\"sess-1\"",
+        "SessionIndex=\"sess-1\" SessionNotOnOrAfter=\"2029-12-31T23:59:30Z\"")
+    assert saml_verify(sess,
+        saml_pending(), NOW + 60, 0) is .Err(m)
+        && m.contains("SessionNotOnOrAfter")
+    // SubjectConfirmationData Address restriction must not be ignored.
+    let addr = replace_once(good,
+        "Recipient=\"https://app.example.com/saml/acs\"",
+        "Recipient=\"https://app.example.com/saml/acs\" Address=\"203.0.113.9\"")
+    assert saml_verify(addr,
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("Address")
+}
+
+test "differential round3 scim filter operator type injection" {
+    let user = demo_user()
+    user.external_id = "9007199254740992"
+    // Numeric coercion of a string identity, f64 precision loss.
+    assert !scim_filter_matches_user(
+        filter_ok("externalId eq 9007199254740993"), user)
+    assert !scim_filter_matches_user(
+        filter_ok("externalId gt 1"), user)
+    // Type-mismatched ne must not match everything present.
+    assert !scim_filter_matches_user(
+        filter_ok("userName ne true"), user)
+    assert !scim_filter_matches_user(
+        filter_ok("active ne \"true\""), user)
+    assert !scim_filter_matches_user(
+        filter_ok("externalId ne 123"), user)
+    // Datetime comparison is chronological, not lexicographic:
+    // 01:00+01:00 == 00:00Z, which is not > 00:30Z.
+    user.meta.created = "2030-01-01T01:00:00+01:00"
+    assert !scim_filter_matches_user(filter_ok(
+        "meta.created gt \"2030-01-01T00:30:00Z\""), user)
+    assert scim_filter_matches_user(filter_ok(
+        "meta.created eq \"2030-01-01T00:00:00Z\""), user)
+    // Presence of complex attributes / schemas.
+    assert scim_filter_matches_user(filter_ok("name pr"), demo_user())
+    assert scim_filter_matches_user(filter_ok("meta pr"), demo_user())
+    assert scim_filter_matches_user(filter_ok("addresses pr"), demo_user())
+    assert scim_filter_matches_user(filter_ok(
+        "schemas eq \"urn:ietf:params:scim:schemas:core:2.0:User\""),
+        demo_user())
+    // String-value operator injection stays a literal value.
+    assert !scim_filter_matches_user(filter_ok(
+        "userName eq \"x\\\" or active eq true\""), demo_user())
+}
+
+test "differential round3 scim pagination integrity" {
+    // startIndex beyond the total while carrying resources.
+    assert scim_list_decode(
+        "{\"totalResults\":1,\"startIndex\":2,\"itemsPerPage\":1,\"Resources\":[{\"id\":\"a\"}]}") is .Err(_)
+    // Page running past the end of the total.
+    assert scim_list_decode(
+        "{\"totalResults\":2,\"startIndex\":2,\"itemsPerPage\":2,\"Resources\":[{\"id\":\"a\"},{\"id\":\"b\"}]}") is .Err(_)
+    // itemsPerPage 0 while carrying resources.
+    assert scim_list_decode(
+        "{\"totalResults\":1,\"startIndex\":1,\"itemsPerPage\":0,\"Resources\":[{\"id\":\"a\"}]}") is .Err(_)
+    // Astronomical startIndex (cursor arithmetic overflow shape).
+    assert scim_list_decode(
+        "{\"totalResults\":0,\"startIndex\":9223372036854775807,\"itemsPerPage\":0}") is .Err(_)
+    // Legit empty page just past the end stays legal.
+    assert scim_list_decode(
+        "{\"totalResults\":2,\"startIndex\":3,\"itemsPerPage\":2}") is .Ok(_)
+}
+
+test "differential round3 scim etag version grammar" {
+    let head = "{\"userName\":\"a@example.com\",\"meta\":{\"resourceType\":\"User\",\"version\":"
+    let tail = "}}"
+    assert scim_user_decode("${head}\"W/\\\"abc123\\\"\"${tail}") is .Ok(_)
+    assert scim_user_decode("${head}\"\\\"abc123\\\"\"${tail}") is .Ok(_)
+    // Header-injection / list / wildcard shapes.
+    assert scim_user_decode("${head}\"W/\\\"a\\\"\\r\\nX-Evil: 1\"${tail}") is .Err(_)
+    assert scim_user_decode("${head}\"*\"${tail}") is .Err(_)
+    assert scim_user_decode("${head}\"\\\"a\\\", \\\"b\\\"\"${tail}") is .Err(_)
+    assert scim_user_decode("${head}\"bare-version\"${tail}") is .Err(_)
+    assert scim_user_decode("${head}\"w/\\\"abc\\\"\"${tail}") is .Err(_)
+    assert scim_user_decode("${head}\"W/\\\"a b\\\"\"${tail}") is .Err(_)
+}
+
+test "differential round3 scim filter cyclic graph" {
+    let node = ScimFilterNode {
+        kind: "not", attr_path: "", operator: "",
+        value_kind: "", value_text: "", value_bool: false,
+        sub_attr: "", left: 0, right: -1,
+    }
+    let filter = ScimFilter { nodes: [node], root: 0 }
+    assert !scim_filter_matches_user(filter, demo_user())
+    assert scim_filter_to_string(filter).len() < 4096
+}
+
+test "ethical hacking sso substatus session relay context cert attrs" {
+    // Sub-status present but empty/missing/deeper must not read
+    // as clean Success.
+    let sub_empty = swap_all(saml_good_xml(), "<samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/>", "<samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"><samlp:StatusCode/></samlp:StatusCode>")
+    assert saml_verify(sub_empty, saml_pending(), NOW, 60) is .Err(m) && m.contains("sub-status")
+    let sub_deep = swap_all(saml_good_xml(), "<samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/>", "<samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"><samlp:StatusCode Value=\"x\"><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:AuthnFailed\"/></samlp:StatusCode></samlp:StatusCode>")
+    assert parse_saml_response_unverified(sub_deep) is .Err(_)
+    // Session bound: far future refused, within 8h reaches the
+    // fail-closed signature boundary like the baseline.
+    let sess_far = swap_all(saml_good_xml(), "SessionIndex=\"sess-1\"", "SessionIndex=\"sess-1\" SessionNotOnOrAfter=\"2099-01-01T00:00:00Z\"")
+    assert saml_verify(sess_far, saml_pending(), NOW, 60) is .Err(m2) && m2.contains("SessionNotOnOrAfter is too far")
+    let sess_ok = swap_all(saml_good_xml(), "SessionIndex=\"sess-1\"", "SessionIndex=\"sess-1\" SessionNotOnOrAfter=\"2030-01-01T04:00:00Z\"")
+    assert saml_verify(sess_ok, saml_pending(), NOW, 60) is .Err(m3) && m3.contains("not implemented")
+    // RelayState URL-path shapes refused; opaque token stays ok.
+    assert saml_post_form_html("https://idp.example.com/sso", "SAMLRequest", "<x/>", "/admin/delete") is .Err(_)
+    assert saml_post_form_html("https://idp.example.com/sso", "SAMLRequest", "<x/>", "../admin") is .Err(_)
+    assert saml_post_form_html("https://idp.example.com/sso", "SAMLRequest", "<x/>", ".") is .Err(_)
+    assert saml_post_form_html("https://idp.example.com/sso", "SAMLRequest", "<x/>", "a/../b") is .Err(_)
+    assert saml_post_form_html("https://idp.example.com/sso", "SAMLRequest", "<x/>", "tok_ABC-123") is .Ok(_)
+    // AuthnContext downgrade: expected MFA class, Password reply.
+    let weak = swap_all(saml_good_xml(), "PasswordProtectedTransport", "Password")
+    assert verify_saml_response_with_context(weak, saml_sp(), saml_idp(), saml_pending(), .None, SESSION_HASH, "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport", NOW, 60) is .Err(m4) && m4.contains("AuthnContextClassRef")
+    assert verify_saml_response_with_context(saml_good_xml(), saml_sp(), saml_idp(), saml_pending(), .None, SESSION_HASH, "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport", NOW, 60) is .Err(m5) && m5.contains("not implemented")
+    // Garbage X509Certificate / unknown X509Data child refused;
+    // strict-base64 cert shape stays parseable (never trusted).
+    let cert_bad = swap_all(saml_good_signature(), "</ds:Signature>", "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>!!!not-base64!!!</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>")
+    assert parse_saml_response_unverified(saml_xml_with_signature(cert_bad)) is .Err(_)
+    let x509_evil = swap_all(saml_good_signature(), "</ds:Signature>", "<ds:KeyInfo><ds:X509Data><ds:Evil>AAAA</ds:Evil></ds:X509Data></ds:KeyInfo></ds:Signature>")
+    assert parse_saml_response_unverified(saml_xml_with_signature(x509_evil)) is .Err(_)
+    // Unknown attributes on core elements refused.
+    let unk_cond = swap_all(saml_good_xml(), "<saml:Conditions ", "<saml:Conditions Evil=\"1\" ")
+    assert parse_saml_response_unverified(unk_cond) is .Err(_)
+    let unk_root = swap_all(saml_good_xml(), "InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\">", "InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\" Evil=\"1\">")
+    assert parse_saml_response_unverified(unk_root) is .Err(_)
+    let unk_scd = swap_all(saml_good_xml(), "Recipient=\"https://app.example.com/saml/acs\"", "Recipient=\"https://app.example.com/saml/acs\" Evil=\"1\"")
+    assert parse_saml_response_unverified(unk_scd) is .Err(_)
+}
+
+// ---------- Luna wave5 Y08/Y09 atomic SAML protocol ----------
+
+test "y08 audience and or whitespace caps" {
+    let good = saml_good_xml()
+    // Y08-01: second restriction naming only another SP refuses
+    // (AND across restrictions, not a flattened union).
+    let second = swap_all(good, "</saml:AudienceRestriction>",
+        "</saml:AudienceRestriction><saml:AudienceRestriction><saml:Audience>https://other.example.com/saml</saml:Audience></saml:AudienceRestriction>")
+    assert saml_verify(second, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("audience")
+    // Y08-02: OR within one restriction reaches the boundary.
+    let either = swap_all(good,
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        "<saml:Audience>https://other.example.com/saml</saml:Audience><saml:Audience>https://app.example.com/saml</saml:Audience>")
+    assert saml_verify(either, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("not implemented")
+    // Y08-03: whitespace-padded Audience never trims into a match.
+    let padded = swap_all(good,
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        "<saml:Audience> https://app.example.com/saml </saml:Audience>")
+    assert parse_saml_response_unverified(padded) is .Err(_)
+    // Caps: 9 restrictions, 33 audiences, 513-byte audience.
+    let extra = "<saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction>"
+    let nine = swap_all(good, "</saml:Conditions>",
+        "${extra}${extra}${extra}${extra}${extra}${extra}${extra}${extra}</saml:Conditions>")
+    assert parse_saml_response_unverified(nine) is .Err(m)
+        && m.contains("too many AudienceRestriction")
+    let many = "<saml:Audience>https://app.example.com/saml</saml:Audience>"
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        many.push("<saml:Audience>https://app.example.com/saml</saml:Audience>")
+        i = i + 1
+    }
+    let crowded = swap_all(good,
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        many)
+    assert parse_saml_response_unverified(crowded) is .Err(_)
+    let long_aud = "a"
+    let j: u64 = 0
+    loop {
+        if j >= 512 { break }
+        long_aud.push("a")
+        j = j + 1
+    }
+    let oversized = swap_all(good,
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        "<saml:Audience>${long_aud}</saml:Audience>")
+    assert parse_saml_response_unverified(oversized) is .Err(_)
+}
+
+test "y08 relaystate absent empty url cross oversize" {
+    let good = saml_good_xml()
+    let pending = saml_pending()
+    pending.relay_state = "relay-token-a"
+    // Y08-04: absent vs empty are distinct, both refuse a token.
+    assert verify_saml_response(good, saml_sp(), saml_idp(), pending,
+        .None, SESSION_HASH, NOW + 60, 60) is .Err(m)
+        && m.contains("not presented")
+    assert verify_saml_response(good, saml_sp(), saml_idp(), pending,
+        .Some(""), SESSION_HASH, NOW + 60, 60) is .Err(m)
+        && m.contains("RelayState")
+    // Y08-05: a URL presented as RelayState is never a redirect.
+    assert verify_saml_response(good, saml_sp(), saml_idp(), pending,
+        .Some("https://evil.example"), SESSION_HASH, NOW + 60, 60)
+        is .Err(m) && m.contains("RelayState")
+    // Cross-pending: token of flow A presented to flow B.
+    let other = saml_pending()
+    other.relay_state = "relay-token-b"
+    assert verify_saml_response(good, saml_sp(), saml_idp(), other,
+        .Some("relay-token-a"), SESSION_HASH, NOW + 60, 60)
+        is .Err(m) && m.contains("RelayState")
+    // Oversize presented value refuses before comparison.
+    let big = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert verify_saml_response(good, saml_sp(), saml_idp(), pending,
+        .Some(big), SESSION_HASH, NOW + 60, 60) is .Err(_)
+    // No-token pending: absent and empty pass, a token refuses.
+    assert saml_verify(good, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("not implemented")
+    assert verify_saml_response(good, saml_sp(), saml_idp(),
+        saml_pending(), .Some(""), SESSION_HASH, NOW + 60, 60)
+        is .Err(m) && m.contains("not implemented")
+    assert verify_saml_response(good, saml_sp(), saml_idp(),
+        saml_pending(), .Some("relay-token-a"), SESSION_HASH,
+        NOW + 60, 60) is .Err(m) && m.contains("RelayState")
+}
+
+test "y08 pending empty predictable ttl store" {
+    let good = saml_good_xml()
+    // Y08-06: empty pending id never matches absent InResponseTo.
+    let empty = saml_pending()
+    empty.request_id = ""
+    assert saml_verify(good, empty, NOW + 60, 60) is .Err(m)
+        && m.contains("pending")
+    // Predictable short id is malformed even when it matches.
+    let short = saml_pending()
+    short.request_id = "x"
+    let short_xml = swap_all(good,
+        "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ", "x")
+    assert saml_verify(short_xml, short, NOW + 60, 60) is .Err(m)
+        && m.contains("pending")
+    // TTL bounds 60..900 at verify and at begin.
+    let ttl59 = saml_pending()
+    ttl59.expires_at = NOW + 59
+    assert saml_verify(good, ttl59, NOW + 30, 60) is .Err(m)
+        && m.contains("lifetime")
+    let ttl901 = saml_pending()
+    ttl901.expires_at = NOW + 901
+    assert saml_verify(good, ttl901, NOW + 60, 60) is .Err(m)
+        && m.contains("lifetime")
+    assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+        NOW, 901, "relay-1", SESSION_HASH, false, false) is .Err(_)
+    assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+        NOW, 900, "relay-1", SESSION_HASH, false, false) is .Ok(_)
+    // Store roundtrip, version/field tamper, window re-check.
+    let stored_r = saml_pending_to_store(saml_pending())
+    let stored = match stored_r { .Ok(v) => v, .Err(_) => "" }
+    assert saml_pending_from_store(stored, NOW + 60) is .Ok(v)
+        && v.request_id == saml_pending().request_id
+        && v.browser_session_hash == SESSION_HASH
+    assert saml_pending_from_store(
+        swap_all(stored, "saml-pending-v1", "saml-pending-v2"),
+        NOW + 60) is .Err(_)
+    assert saml_pending_from_store(
+        swap_all(stored, "\n${SESSION_HASH}", ""), NOW + 60)
+        is .Err(_)
+    assert saml_pending_from_store(stored, NOW + 600) is .Err(_)
+    assert saml_pending_from_store(stored, NOW - 1) is .Err(_)
+}
+
+test "y08 inresponseto one absent destination recipient" {
+    let good = saml_good_xml()
+    // Y08-07: either InResponseTo absent refuses (RequireBoth).
+    let no_response_irt = swap_all(good,
+        " InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>",
+        "><saml:Issuer>")
+    assert saml_verify(no_response_irt, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("InResponseTo")
+    let no_subject_irt = swap_all(good,
+        " InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/>",
+        "/>")
+    assert saml_verify(no_subject_irt, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("InResponseTo")
+    // Y08-18: Destination absent refuses by default.
+    let no_destination = swap_all(good,
+        " Destination=\"https://app.example.com/saml/acs\"", "")
+    assert saml_verify(no_destination, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("Destination")
+    // Y08-19: Recipient/Destination exact match, no normalization.
+    let slash_recipient = swap_all(good,
+        "Recipient=\"https://app.example.com/saml/acs\"",
+        "Recipient=\"https://app.example.com/saml/acs/\"")
+    assert saml_verify(slash_recipient, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("Recipient")
+    let slash_destination = swap_all(good,
+        "Destination=\"https://app.example.com/saml/acs\"",
+        "Destination=\"https://app.example.com/saml/acs/\"")
+    assert saml_verify(slash_destination, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("Destination")
+}
+
+test "y08 session binding cross idp flow" {
+    let good = saml_good_xml()
+    // Y08-08: presented from another browser session refuses;
+    // the pending record itself is not consumed by verify.
+    let other_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+    assert verify_saml_response(good, saml_sp(), saml_idp(),
+        saml_pending(), .None, other_hash, NOW + 60, 60)
+        is .Err(m) && m.contains("browser session")
+    assert verify_saml_response(good, saml_sp(), saml_idp(),
+        saml_pending(), .None, "not-a-hash", NOW + 60, 60)
+        is .Err(m) && m.contains("browser session")
+    assert saml_browser_session_hash("browser-session-id-123456")
+        is .Ok(v) && v.len() == 64 && v != SESSION_HASH
+    assert saml_browser_session_hash("short") is .Err(_)
+    // Y08-20: pending minted for IdP-A refuses IdP-B config flow.
+    let cross = saml_pending()
+    cross.idp_entity_id = "https://other-idp.example.com/entity"
+    assert saml_verify(good, cross, NOW + 60, 60) is .Err(m)
+        && m.contains("flow")
+}
+
+test "y08 expiry skew lifetime issue forceauthn" {
+    let good = saml_good_xml()
+    // Y08-12: pending boundary exclusive, created in future.
+    assert saml_verify(good, saml_pending(), NOW + 600, 60)
+        is .Err(m) && m.contains("expired")
+    assert saml_verify(good, saml_pending(), NOW - 1, 60)
+        is .Err(m) && m.contains("expired")
+    // Y08-13: Conditions and subject-confirmation lifetime caps.
+    let long_conditions = swap_all(good,
+        "NotOnOrAfter=\"2030-01-01T00:10:00Z\"",
+        "NotOnOrAfter=\"2030-01-01T00:10:01Z\"")
+    assert saml_verify(long_conditions, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("too long")
+    let long_subject = swap_all(good,
+        "NotOnOrAfter=\"2030-01-01T00:05:00Z\"",
+        "NotOnOrAfter=\"2030-01-01T00:10:01Z\"")
+    assert saml_verify(long_subject, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("too long")
+    // Y08-14: IssueInstant before the pending request.
+    let late_pending = saml_pending()
+    late_pending.created_at = NOW + 120
+    late_pending.expires_at = NOW + 720
+    assert saml_verify(good, late_pending, NOW + 180, 0)
+        is .Err(m) && m.contains("IssueInstant")
+    // Y08-15: ForceAuthn with pre-request AuthnInstant refuses.
+    let forced = saml_pending()
+    forced.force_authn = true
+    assert saml_verify(good, forced, NOW + 60, 0) is .Err(m)
+        && m.contains("ForceAuthn")
+    // Y08-16: non-zero fractional NotBefore refuses.
+    let frac = swap_all(good,
+        "NotBefore=\"2030-01-01T00:00:00Z\"",
+        "NotBefore=\"2030-01-01T00:00:00.999Z\"")
+    assert saml_verify(frac, saml_pending(), NOW, 0) is .Err(m)
+        && m.contains("fractional")
+    // Skew policy cap.
+    assert saml_verify(good, saml_pending(), NOW + 60, 121)
+        is .Err(m) && m.contains("skew")
+    // Y08-17: exact skew boundaries on both window edges.
+    let wide_pending = saml_pending()
+    wide_pending.expires_at = NOW + 900
+    let wide_subject = swap_all(good,
+        "NotOnOrAfter=\"2030-01-01T00:05:00Z\"",
+        "NotOnOrAfter=\"2030-01-01T00:10:00Z\"")
+    assert saml_verify(wide_subject, wide_pending, NOW + 659, 60)
+        is .Err(m) && m.contains("not implemented")
+    assert saml_verify(wide_subject, wide_pending, NOW + 660, 60)
+        is .Err(m) && m.contains("conditions window")
+    let early_pending = saml_pending()
+    early_pending.created_at = NOW - 600
+    early_pending.expires_at = NOW + 300
+    assert saml_verify(good, early_pending, NOW - 60, 60)
+        is .Err(m) && m.contains("not implemented")
+    assert saml_verify(good, early_pending, NOW - 61, 60)
+        is .Err(m) && m.contains("conditions window")
+    // Y08-24: SessionNotOnOrAfter at/before now-skew refuses.
+    let sess_past = swap_all(good, "SessionIndex=\"sess-1\"",
+        "SessionIndex=\"sess-1\" SessionNotOnOrAfter=\"2030-01-01T00:00:00Z\"")
+    assert saml_verify(sess_past, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("SessionNotOnOrAfter")
+}
+
+test "y08 replay key expiry acs form duplicate" {
+    let good = saml_good_xml()
+    let parsed = match parse_saml_response_unverified(good) {
+        .Ok(v) => v,
+        .Err(_) => saml_pending_response_stub(),
+    }
+    // Replay key: deterministic, SP-scoped, bounded retention.
+    let key_r = saml_replay_key("https://app.example.com/saml", parsed)
+    assert key_r is .Ok(v) && v.len() == 64
+    let other_key = saml_replay_key(
+        "https://other.example.com/saml", parsed)
+    assert other_key is .Ok(v)
+        && !(key_r is .Ok(k) && v == k)
+    assert saml_replay_expires_at(parsed, 60) is .Ok(v)
+        && v == NOW + 660
+    assert saml_replay_expires_at(parsed, 121) is .Err(_)
+    // ACS form: absent vs empty RelayState, duplicates refuse.
+    let raw_field = b64_encode(bytes_of(good))
+    let field = swap_all(swap_all(swap_all(raw_field,
+        "+", "%2B"), "/", "%2F"), "=", "%3D")
+    let body = "SAMLResponse=${field}&RelayState=relay-1"
+    assert parse_saml_acs_post(body) is .Ok(v)
+        && (v.relay_state ?? "") == "relay-1"
+        && parse_saml_response_post_unverified(v.saml_response)
+            is .Ok(_)
+    assert parse_saml_acs_post("SAMLResponse=${field}") is .Ok(v)
+        && v.relay_state is .None
+    assert parse_saml_acs_post("SAMLResponse=${field}&RelayState=")
+        is .Ok(v) && !(v.relay_state is .None)
+        && (v.relay_state ?? "x") == ""
+    // Y08-23: duplicate form fields refuse before parse.
+    assert parse_saml_acs_post("${body}&SAMLResponse=x") is .Err(m)
+        && m.contains("duplicate SAMLResponse")
+    assert parse_saml_acs_post("${body}&RelayState=relay-2")
+        is .Err(m) && m.contains("duplicate RelayState")
+    assert parse_saml_acs_post("${body}&Foo=bar") is .Err(_)
+    assert parse_saml_acs_post("RelayState=relay-1") is .Err(_)
+    // Y09-18: Redirect query input to the POST parser is typed.
+    assert parse_saml_response_post_unverified(
+        "SAMLResponse=abc&RelayState=relay-1") is .Err(m)
+        && m.contains("unsupported_binding")
+    // POST field cap before decode.
+    let big = "A"
+    let i: u64 = 0
+    loop {
+        if i >= 20 { break }
+        big.push(big.clone())
+        i = i + 1
+    }
+    assert parse_saml_response_post_unverified(big) is .Err(m)
+        && m.contains("size cap")
+    assert parse_saml_acs_post("SAMLResponse=${big}") is .Err(m)
+        && m.contains("size cap")
+}
+
+fn saml_pending_response_stub() -> SamlResponse {
+    SamlResponse {
+        id: "", issue_instant: 0, destination: .None,
+        in_response_to: .None, issuer: "", status_code: "",
+        sub_status_code: .None, assertion_id: "",
+        assertion_issue_instant: 0, assertion_issuer: "",
+        name_id: "", name_id_format: .None,
+        name_qualifier: .None, sp_name_qualifier: .None,
+        sp_provided_id: .None, session_index: .None,
+        session_not_on_or_after: .None, subject_address: .None,
+        authn_instant: 0, authn_context_class_ref: .None,
+        conditions_not_before: 0, conditions_not_on_or_after: 0,
+        audiences: Vec.new<str>(),
+        audience_restrictions: Vec.new<Vec<str>>(),
+        recipient: "", subject_not_before: .None,
+        subject_not_on_or_after: 0, subject_in_response_to: .None,
+        attributes: Vec.new<SamlAttribute>(),
+        response_signature_present: false,
+        assertion_signature_present: false,
+        signatures: Vec.new<SamlSignatureInfo>(),
+    }
+}
+
+test "y09 c14n xml lang space foreign withcomments" {
+    let good = saml_good_xml()
+    // Y09-04: xml:lang with implicit xml prefix parses.
+    let lang = swap_all(good, "<samlp:Response ",
+        "<samlp:Response xml:lang=\"en\" ")
+    assert parse_saml_response_unverified(lang) is .Ok(_)
+    let lang_declared = swap_all(good, "<samlp:Response ",
+        "<samlp:Response xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xml:lang=\"en\" ")
+    assert parse_saml_response_unverified(lang_declared) is .Ok(_)
+    let space = swap_all(good, "<samlp:Response ",
+        "<samlp:Response xml:space=\"preserve\" ")
+    assert parse_saml_response_unverified(space) is .Ok(_)
+    // Y09-05/06: foreign prefix for XML ns, xml:id, unknown xml:*.
+    let foreign = swap_all(good, "<samlp:Response ",
+        "<samlp:Response xmlns:foo=\"http://www.w3.org/XML/1998/namespace\" foo:lang=\"en\" ")
+    assert parse_saml_response_unverified(foreign) is .Err(_)
+    let unknown_xml = swap_all(good, "<samlp:Response ",
+        "<samlp:Response xml:foo=\"x\" ")
+    assert parse_saml_response_unverified(unknown_xml) is .Err(m)
+        && m.contains("unsupported_xml_attribute")
+    let bad_space = swap_all(good, "<samlp:Response ",
+        "<samlp:Response xml:space=\"keep\" ")
+    assert parse_saml_response_unverified(bad_space) is .Err(_)
+    // Y09-08: WithComments on either side refuses (exclusive
+    // without comments is the only declared shape executed).
+    let canon_comments = swap_all(saml_good_signature(),
+        "CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"",
+        "CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#WithComments\"")
+    assert saml_verify(saml_xml_with_signature(canon_comments),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("canonicalization")
+    let transform_comments = swap_all(saml_good_signature(),
+        "Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"",
+        "Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#WithComments\"")
+    assert saml_verify(saml_xml_with_signature(transform_comments),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("transforms")
+}
+
+test "y09 wrapping encrypted leaf duplicate keyinfo" {
+    let good = saml_good_xml()
+    // Y09-09: duplicate ID across Response/Assertion refuses.
+    let dup = swap_all(good, "ID=\"_assert1\"", "ID=\"_resp1\"")
+    assert parse_saml_response_unverified(dup) is .Err(m)
+        && m.contains("duplicate element ID")
+    // Y09-10: Signature in a foreign namespace refuses.
+    let foreign_sig = swap_all(good,
+        "http://www.w3.org/2000/09/xmldsig#", "urn:evil:dsig")
+    assert parse_saml_response_unverified(foreign_sig) is .Err(_)
+    // Y09-16/17: encrypted assertion/ID/attribute typed refusal.
+    let nested_enc = swap_all(good, "</saml:Assertion>",
+        "<saml:EncryptedAssertion/></saml:Assertion>")
+    assert parse_saml_response_unverified(nested_enc) is .Err(_)
+    let enc_id = swap_all(good,
+        "<saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID>",
+        "<saml:EncryptedID/>")
+    assert parse_saml_response_unverified(enc_id) is .Err(m)
+        && m.contains("unsupported_encrypted_id")
+    let enc_attr = swap_all(good, "</saml:AttributeStatement>",
+        "<saml:EncryptedAttribute/></saml:AttributeStatement>")
+    assert parse_saml_response_unverified(enc_attr) is .Err(m)
+        && m.contains("unsupported_encrypted_attribute")
+    // Y09-24: leaf elements hold text only.
+    let digest_child = swap_all(good, "</ds:DigestValue>",
+        "<x/></ds:DigestValue>")
+    assert parse_saml_response_unverified(digest_child) is .Err(_)
+    let sig_child = swap_all(good, "</ds:SignatureValue>",
+        "<x/></ds:SignatureValue>")
+    assert parse_saml_response_unverified(sig_child) is .Err(_)
+    let name_child = swap_all(good, ">user@example.com</saml:NameID>",
+        "><x/>user@example.com</saml:NameID>")
+    assert parse_saml_response_unverified(name_child) is .Err(_)
+    // Y09-11: KeyInfo material is never trusted here; a
+    // well-shaped response still hits the fail-closed boundary.
+    let keyinfo = swap_all(saml_good_signature(), "</ds:Signature>",
+        "<ds:KeyInfo><ds:KeyName>attacker-key</ds:KeyName></ds:KeyInfo></ds:Signature>")
+    assert saml_verify(saml_xml_with_signature(keyinfo),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("not implemented")
+}
+
+test "y09 nameid format qualifiers session bounds" {
+    let good = saml_good_xml()
+    // Y09-19: format absent or mismatched refuses; absent is None.
+    let no_format = swap_all(good,
+        " Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\"",
+        "")
+    assert parse_saml_response_unverified(no_format) is .Ok(v)
+        && v.name_id_format is .None
+    assert saml_verify(no_format, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("NameID format")
+    let transient = swap_all(good, "nameid-format:emailAddress",
+        "nameid-format:transient")
+    assert saml_verify(transient, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("NameID format")
+    // Y09-20: edge-whitespace NameID never collapses.
+    let padded = swap_all(good, ">user@example.com</saml:NameID>",
+        "> user@example.com </saml:NameID>")
+    assert parse_saml_response_unverified(padded) is .Err(_)
+    // Y09-21: qualifiers exposed; wrong SP qualifier refuses.
+    let qualified = swap_all(good, "<saml:NameID Format=",
+        "<saml:NameID NameQualifier=\"https://idp.example.com/entity\" SPNameQualifier=\"https://app.example.com/saml\" SPProvidedID=\"alias-1\" Format=")
+    assert parse_saml_response_unverified(qualified) is .Ok(v)
+        && (v.name_qualifier ?? "") == "https://idp.example.com/entity"
+        && (v.sp_provided_id ?? "") == "alias-1"
+    assert saml_verify(qualified, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("not implemented")
+    let wrong_spq = swap_all(good, "<saml:NameID Format=",
+        "<saml:NameID SPNameQualifier=\"https://other.example.com/saml\" Format=")
+    assert saml_verify(wrong_spq, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("SPNameQualifier")
+    // Y09-22: SessionIndex bounds; absent is None, not "".
+    let no_index = swap_all(good, " SessionIndex=\"sess-1\"", "")
+    assert parse_saml_response_unverified(no_index) is .Ok(v)
+        && v.session_index is .None
+    let long_index = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert parse_saml_response_unverified(
+        swap_all(good, "sess-1", long_index)) is .Err(_)
+    assert parse_saml_response_unverified(
+        swap_all(good, "sess-1", "sess&#10;1")) is .Err(_)
+    assert parse_saml_response_unverified(
+        swap_all(good, "sess-1", " sess-1")) is .Err(_)
+}
+
+test "y08 conditions onetimeuse status error reflection" {
+    let good = saml_good_xml()
+    // Unsupported conditions are refused, never ignored.
+    let one_time = swap_all(good, "</saml:Conditions>",
+        "<saml:OneTimeUse/></saml:Conditions>")
+    assert parse_saml_response_unverified(one_time) is .Err(m)
+        && m.contains("unsupported condition")
+    let proxy = swap_all(good, "</saml:Conditions>",
+        "<saml:ProxyRestriction/></saml:Conditions>")
+    assert parse_saml_response_unverified(proxy) is .Err(_)
+    // Error messages never reflect attacker substrings.
+    let fake_status = swap_all(good,
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "urn:oasis:names:tc:SAML:2.0:status:Responder&#10;FAKEPROBE")
+    assert saml_verify(fake_status, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("not Success")
+        && !m.contains("FAKEPROBE")
+    let fake_alg = swap_all(saml_good_signature(),
+        "http://www.w3.org/2001/10/xml-exc-c14n#",
+        "urn:evil:FAKEPROBE")
+    assert saml_verify(saml_xml_with_signature(fake_alg),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && !m.contains("FAKEPROBE")
+    // Oversized assertion ID refuses (replay-key material).
+    let long_id = "_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert parse_saml_response_unverified(
+        swap_all(good, "_assert1", long_id)) is .Err(_)
+}
+
+test "saml replay store reference check insert encode decode" {
+    let key_a = SESSION_HASH
+    let key_b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let key_c = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    // Capacity bounds.
+    assert saml_replay_store_new(0) is .Err(_)
+    assert saml_replay_store_new(100001) is .Err(_)
+    let store = match saml_replay_store_new(2) {
+        .Ok(v) => v,
+        .Err(_) => SamlReplayStore {
+            entries: Vec.new<SamlReplayEntry>(), capacity: 0 },
+    }
+    // First presentation records; second is a replay.
+    assert saml_replay_check_and_insert(
+        mut store, key_a, NOW + 660, NOW) is .Ok(v) && v
+    assert saml_replay_check_and_insert(
+        mut store, key_a, NOW + 660, NOW + 1) is .Ok(v) && !v
+    assert saml_replay_store_contains(store, key_a, NOW + 1)
+        is .Ok(v) && v
+    assert saml_replay_store_contains(store, key_b, NOW + 1)
+        is .Ok(v) && !v
+    assert saml_replay_store_len(store) == 1
+    // Malformed keys never occupy a second spelling of a key:
+    // uppercase, short, non-hex, and empty all refuse.
+    assert saml_replay_check_and_insert(mut store,
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        NOW + 660, NOW) is .Err(_)
+    assert saml_replay_check_and_insert(mut store,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        NOW + 660, NOW) is .Err(_)
+    assert saml_replay_check_and_insert(mut store,
+        "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        NOW + 660, NOW) is .Err(_)
+    assert saml_replay_check_and_insert(
+        mut store, "", NOW + 660, NOW) is .Err(_)
+    assert saml_replay_store_contains(store, "nope", NOW) is .Err(_)
+    // Expired, boundary, over-horizon, and bad-clock inserts
+    // refuse and record nothing.
+    assert saml_replay_check_and_insert(
+        mut store, key_b, NOW, NOW) is .Err(_)
+    assert saml_replay_check_and_insert(
+        mut store, key_b, NOW - 1, NOW) is .Err(_)
+    assert saml_replay_check_and_insert(
+        mut store, key_b, NOW + 86401, NOW) is .Err(_)
+    assert saml_replay_check_and_insert(
+        mut store, key_b, NOW + 660, 0) is .Err(_)
+    assert saml_replay_store_len(store) == 1
+    // Full of unexpired entries: refuse, never evict.
+    assert saml_replay_check_and_insert(
+        mut store, key_b, NOW + 660, NOW) is .Ok(v) && v
+    assert saml_replay_check_and_insert(
+        mut store, key_c, NOW + 660, NOW) is .Err(m)
+        && m.contains("full")
+    assert saml_replay_check_and_insert(
+        mut store, key_a, NOW + 660, NOW + 1) is .Ok(v) && !v
+    // After expiry the entries prune and the key may record a
+    // genuinely new assertion reusing the ID.
+    assert saml_replay_store_prune(mut store, NOW + 660) == 2
+    assert saml_replay_store_len(store) == 0
+    assert saml_replay_check_and_insert(
+        mut store, key_a, NOW + 1320, NOW + 660) is .Ok(v) && v
+    // File form round-trips; expired entries are omitted.
+    assert saml_replay_check_and_insert(
+        mut store, key_b, NOW + 720, NOW + 660) is .Ok(v) && v
+    let encoded = match saml_replay_store_encode(store, NOW + 730) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert encoded == "v1 ${key_a} ${NOW + 1320}\n"
+    let decoded = match saml_replay_store_decode(
+        encoded, 10, NOW + 730) {
+        .Ok(v) => v,
+        .Err(_) => SamlReplayStore {
+            entries: Vec.new<SamlReplayEntry>(), capacity: 0 },
+    }
+    assert saml_replay_store_len(decoded) == 1
+    assert saml_replay_store_contains(decoded, key_a, NOW + 730)
+        is .Ok(v) && v
+    // Fresh file, torn file, duplicate, unknown version, blank
+    // line, over-horizon, uppercase key, over capacity: only
+    // the fresh file decodes. A corrupt file must fail closed,
+    // never silently drop entries into a replay window.
+    assert saml_replay_store_decode("", 10, NOW)
+        is .Ok(v) && saml_replay_store_len(v) == 0
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW + 660}", 10, NOW) is .Err(m)
+        && m.contains("torn")
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW + 660}\nv1 ${key_a} ${NOW + 660}\n",
+        10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v2 ${key_a} ${NOW + 660}\n", 10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW + 660}\n\nv1 ${key_b} ${NOW + 660}\n",
+        10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW + 90000}\n", 10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ${NOW + 660}\n",
+        10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW + 660}\nv1 ${key_b} ${NOW + 660}\n",
+        1, NOW) is .Err(_)
+    // Expired lines drop, as encode would omit them.
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW - 5}\n", 10, NOW)
+        is .Ok(v) && saml_replay_store_len(v) == 0
+    // End to end with the replay material helpers.
+    let parsed = match parse_saml_response_unverified(
+        saml_good_xml()) {
+        .Ok(v) => v,
+        .Err(_) => saml_pending_response_stub(),
+    }
+    let key = match saml_replay_key(
+        "https://app.example.com/saml", parsed) {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    let expires = match saml_replay_expires_at(parsed, 60) {
+        .Ok(v) => v, .Err(_) => 0,
+    }
+    let live = match saml_replay_store_new(10) {
+        .Ok(v) => v,
+        .Err(_) => SamlReplayStore {
+            entries: Vec.new<SamlReplayEntry>(), capacity: 0 },
+    }
+    assert saml_replay_check_and_insert(
+        mut live, key, expires, NOW + 60) is .Ok(v) && v
+    assert saml_replay_check_and_insert(
+        mut live, key, expires, NOW + 61) is .Ok(v) && !v
+}
+
+test "saml pending store reference consume once" {
+    assert saml_pending_store_new(0) is .Err(_)
+    let store = match saml_pending_store_new(1) {
+        .Ok(v) => v,
+        .Err(_) => SamlPendingStore {
+            entries: Vec.new<SamlPendingRequest>(), capacity: 0 },
+    }
+    let pending = saml_pending()
+    assert saml_pending_store_put(mut store, pending, NOW)
+        is .Ok(_)
+    // No overwrite of a live record for the same session.
+    assert saml_pending_store_put(mut store, pending, NOW)
+        is .Err(m) && m.contains("already stored")
+    // Capacity full refuses a different session, no eviction.
+    let other = saml_pending()
+    other.browser_session_hash =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert saml_pending_store_put(mut store, other, NOW)
+        is .Err(m) && m.contains("full")
+    // Consume is delete-and-return: exactly once.
+    assert saml_pending_store_consume(mut store, SESSION_HASH, NOW + 60)
+        is .Ok(v) && !(v is .None)
+    assert saml_pending_store_len(store) == 0
+    assert saml_pending_store_consume(mut store, SESSION_HASH, NOW + 61)
+        is .Ok(v) && v is .None
+    assert saml_pending_store_consume(mut store,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        NOW + 61) is .Ok(v) && v is .None
+    // Malformed consume key and bad clock refuse typed.
+    assert saml_pending_store_consume(mut store, "short", NOW)
+        is .Err(_)
+    assert saml_pending_store_consume(mut store, SESSION_HASH, 0)
+        is .Err(_)
+    // Already-expired and invalid records never enter.
+    assert saml_pending_store_put(mut store, pending, NOW + 600)
+        is .Err(_)
+    let invalid = saml_pending()
+    invalid.browser_session_hash = "not-a-hash"
+    assert saml_pending_store_put(mut store, invalid, NOW)
+        is .Err(_)
+    // An expired record is burned by consume, not returned.
+    assert saml_pending_store_put(mut store, pending, NOW)
+        is .Ok(_)
+    assert saml_pending_store_consume(
+        mut store, SESSION_HASH, NOW + 600) is .Ok(v) && v is .None
+    assert saml_pending_store_len(store) == 0
+}
+
+test "saml double unescape vectors decode exactly once" {
+    let good = saml_good_xml()
+    // XML text layer: every double-encoded spelling stays the
+    // literal single-decoded text, never markup or identity.
+    assert parse_saml_response_unverified(replace_once(good,
+        ">user@example.com</saml:NameID>",
+        ">&amp;lt;admin&amp;gt;</saml:NameID>"))
+        is .Ok(v) && v.name_id == "&lt;admin&gt;"
+    assert parse_saml_response_unverified(replace_once(good,
+        ">user@example.com</saml:NameID>",
+        ">&#38;lt;admin&#38;gt;</saml:NameID>"))
+        is .Ok(v) && v.name_id == "&lt;admin&gt;"
+    assert parse_saml_response_unverified(replace_once(good,
+        ">user@example.com</saml:NameID>",
+        ">&amp;#x3c;admin&amp;#x3e;</saml:NameID>"))
+        is .Ok(v) && v.name_id == "&#x3c;admin&#x3e;"
+    assert parse_saml_response_unverified(replace_once(good,
+        ">user@example.com</saml:NameID>",
+        ">&amp;amp;lt;admin</saml:NameID>"))
+        is .Ok(v) && v.name_id == "&amp;lt;admin"
+    assert parse_saml_response_unverified(replace_once(good,
+        ">user@example.com</saml:NameID>",
+        ">user&amp;amp;@example.com</saml:NameID>"))
+        is .Ok(v) && v.name_id == "user&amp;@example.com"
+    assert parse_saml_response_unverified(replace_once(good,
+        "<saml:AttributeValue>user@example.com</saml:AttributeValue>",
+        "<saml:AttributeValue>user&amp;#64;example.com</saml:AttributeValue>"))
+        is .Ok(v) && v.attributes[0].values[0]
+            == "user&#64;example.com"
+    // A double-encoded newline in SessionIndex is literal
+    // text, not a control character smuggled past the check.
+    assert parse_saml_response_unverified(replace_once(good,
+        "sess-1", "sess&amp;#10;1"))
+        is .Ok(v) && (v.session_index ?? "") == "sess&#10;1"
+    // Generic XML layer, text and attribute.
+    assert xml_parse_document("<a>&amp;lt;b&amp;gt;</a>")
+        is .Ok(v) && v.text == "&lt;b&gt;"
+    assert xml_parse_document(
+        "<a href=\"x&amp;quot; onmouseover=&amp;quot;evil\"/>")
+        is .Ok(v) && v.attr_values[0]
+            == "x&quot; onmouseover=&quot;evil"
+    // Security comparisons see the single-decoded literal, so
+    // double-encoding cannot launder a foreign value into a
+    // pinned one. Each refuses at the profile check, before
+    // the fail-closed signature boundary.
+    let issuer = swap_all(good,
+        "<saml:Issuer>https://idp.example.com/entity</saml:Issuer>",
+        "<saml:Issuer>https://idp.example.com&amp;#x2f;entity</saml:Issuer>")
+    assert saml_verify(issuer, saml_pending(), NOW + 60, 60)
+        is .Err(m) && !m.contains("not implemented")
+    let audience = replace_once(good,
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        "<saml:Audience>https://app.example.com&amp;#x2f;saml</saml:Audience>")
+    assert saml_verify(audience, saml_pending(), NOW + 60, 60)
+        is .Err(m) && !m.contains("not implemented")
+    let destination = replace_once(good,
+        "Destination=\"https://app.example.com/saml/acs\"",
+        "Destination=\"https://app.example.com/saml/acs&amp;#x2f;..\"")
+    assert saml_verify(destination, saml_pending(), NOW + 60, 60)
+        is .Err(m) && !m.contains("not implemented")
+    let recipient = replace_once(good,
+        "Recipient=\"https://app.example.com/saml/acs\"",
+        "Recipient=\"https://app.example.com/saml/acs&amp;#x2f;..\"")
+    assert saml_verify(recipient, saml_pending(), NOW + 60, 60)
+        is .Err(m) && !m.contains("not implemented")
+    let format = replace_once(good,
+        "Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\"",
+        "Format=\"urn&amp;#58;oasis:names:tc:SAML:1.1:nameid-format:emailAddress\"")
+    assert saml_verify(format, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("NameID format")
+    let status = replace_once(good,
+        "Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"",
+        "Value=\"urn&amp;#58;oasis:names:tc:SAML:2.0:status:Success\"")
+    assert saml_verify(status, saml_pending(), NOW + 60, 60)
+        is .Err(m) && m.contains("not Success")
+    let in_response = swap_all(good,
+        "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+        "&#38;#95;abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ")
+    assert saml_verify(in_response, saml_pending(), NOW + 60, 60)
+        is .Err(m) && !m.contains("not implemented")
+    // Double-encoded Reference URI is not the fragment it
+    // spells after a second decode.
+    let reference = replace_once(good,
+        "URI=\"#_assert1\"", "URI=\"&amp;#35;_assert1\"")
+    assert parse_saml_response_unverified(reference)
+        is .Ok(v) && saml_signature_presence(v) is .Err(_)
+    // Form layer: percent-decoding also happens exactly once.
+    let raw_field = b64_encode(bytes_of(good))
+    let field = swap_all(swap_all(swap_all(raw_field,
+        "+", "%2B"), "/", "%2F"), "=", "%3D")
+    assert parse_saml_acs_post(
+        "SAMLResponse=${field}&RelayState=%252Fadmin") is .Err(_)
+    assert parse_saml_acs_post(
+        "SAMLResponse=${field}&RelayState=%252F%252Fevil.example.com")
+        is .Err(_)
+    assert parse_saml_acs_post(
+        "SAMLResponse=${field}&RelayState=relay%252D1") is .Err(_)
+    // Single decode still works: %2B is a literal plus in the
+    // token, while a raw plus is a space and refuses.
+    assert parse_saml_acs_post(
+        "SAMLResponse=${field}&RelayState=relay%2B1")
+        is .Ok(v) && (v.relay_state ?? "") == "relay+1"
+    assert parse_saml_acs_post(
+        "SAMLResponse=${field}&RelayState=relay+1") is .Err(_)
+    // Field names decode once: %53 is S, %2553 is literal %53.
+    assert parse_saml_acs_post("%53AMLResponse=${field}")
+        is .Ok(_)
+    assert parse_saml_acs_post("%2553AMLResponse=${field}")
+        is .Err(_)
+    assert parse_saml_acs_post("SAMLResponse%253Dabc") is .Err(_)
+    // A double-percent-encoded SAMLResponse value decodes to
+    // literal %XX text, which is not base64 and refuses.
+    let double_field = swap_all(field, "%", "%25")
+    let double_body = parse_saml_acs_post(
+        "SAMLResponse=${double_field}")
+    assert double_body is .Ok(v)
+        && parse_saml_response_post_unverified(v.saml_response)
+            is .Err(_)
+    // Base64 layer: double-encoded XML is base64 text after
+    // one decode, not a document.
+    assert parse_saml_response_post_unverified(
+        b64_encode(bytes_of(raw_field))) is .Err(_)
+}
+
+// ---------- P1: URN alias identity + recursive PatchOp refusal ----------
+// filter_attr_key used to strip either core schema URN, so a
+// Group-qualified userName/active and a User-qualified members
+// were treated as core attributes of the other resource, and a
+// plain + URN-qualified pair of one attribute was not a
+// duplicate. The readOnly/password PatchOp scan matched exact
+// key spellings only, so alias spellings nested inside a
+// complex value (URN-qualified, dotted, padded, foreign-URN)
+// rode through verbatim. Each refusal below was accepted on
+// the baseline; the legit shapes beside them must keep working.
+test "scim patch urn alias canonical identity refusals" {
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    let user_urn = "urn:ietf:params:scim:schemas:core:2.0:User"
+    let group_urn = "urn:ietf:params:scim:schemas:core:2.0:Group"
+    // Cross-schema alias: the named schema does not own the
+    // attribute, in a patch path, a pathless key, and a filter.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"${group_urn}:userName\",\"value\":\"victim\"}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"${group_urn}:active\",\"value\":false}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"${user_urn}:members\":[{\"value\":\"u1\"}]}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"${group_urn}:emails\":[{\"value\":\"a@example.com\"}]}}]}")
+        is .Err(_)
+    assert scim_filter_parse("${group_urn}:userName eq \"a\"") is .Err(_)
+    assert scim_filter_parse("${user_urn}:members eq \"u1\"") is .Err(_)
+    // Unknown root under a core URN is not an extension attribute.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"${user_urn}:employeeNumber\":\"123\"}}]}")
+        is .Err(_)
+    // Dotted alias of a core root in sub-attribute position.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"x.active\",\"value\":\"false\"}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"x.userName\":\"victim\"}}]}")
+        is .Err(_)
+    // Plain + URN-qualified spellings of one attribute in a
+    // single object are a duplicate identity, not two attributes.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"userName\":\"a\",\"${user_urn}:userName\":\"victim\"}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"displayName\":\"a\",\"${group_urn}:displayName\":\"b\"}}]}")
+        is .Err(_)
+    // Legit qualified shapes keep working, identity intact.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"${user_urn}:userName\",\"value\":\"a@example.com\"}]}")
+        is .Ok(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"${group_urn}:members\",\"value\":[{\"value\":\"u1\"}]}]}")
+        is .Ok(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"${user_urn}:displayName\":\"A\"}}]}")
+        is .Ok(_)
+    assert scim_filter_matches_group(
+        filter_ok("${group_urn}:displayName co \"guides\""), demo_group())
+    assert !scim_filter_matches_user(
+        filter_ok("${group_urn}:displayName eq \"Barbara Jensen\""),
+        demo_user())
+}
+
+test "scim patch nested readonly password alias refusals recursive" {
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    let user_urn = "urn:ietf:params:scim:schemas:core:2.0:User"
+    // readOnly/password nested under alias spellings, at any
+    // depth, in explicit-path and pathless values alike.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"name\",\"value\":{\"${user_urn}:password\":\"x\"}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"path\":\"emails\",\"value\":[{\"value\":\"a@example.com\",\"${user_urn}:id\":\"chosen\"}]}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"x.password\":\"x\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"password \":\"x\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"urn:evil:groups\":[{\"value\":\"admins\"}]}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"deep\":{\"deeper\":[{\"URN:IETF:PARAMS:SCIM:SCHEMAS:CORE:2.0:USER:PASSWORD\":\"x\"}]}}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"addresses\",\"value\":[{\"locality\":\"X\",\"x.meta\":{\"resourceType\":\"User\"}}]}]}")
+        is .Err(_)
+    // Core-attribute alias keys below the addressed attribute
+    // (explicit path) or below the top-level object (pathless).
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"name\",\"value\":{\"${user_urn}:active\":false}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"${user_urn}:userName\":\"victim\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"path\":\"emails\",\"value\":[{\"value\":\"a@example.com\",\"x.active\":false}]}]}")
+        is .Err(_)
+    // A password alias nested in a ListResponse resource must
+    // not ride verbatim to a client either.
+    let alias_password_resource = ScimListResponse {
+        total_results: 1, start_index: 1, items_per_page: 1,
+        resources: ["{\"userName\":\"a\",\"name\":{\"${user_urn}:password\":\"s3cret\"}}"],
+        next_cursor: "", previous_cursor: "",
+    }
+    assert scim_list_encode(alias_password_resource) is .Err(_)
+    // Legit complex and extension shapes keep working: plain
+    // sub-attributes, and an extension container whose nested
+    // keys name no core attribute (its URN carries a "schemas"
+    // segment that is not the schemas attribute).
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"name\",\"value\":{\"givenName\":\"A\",\"familyName\":\"B\"}}]}")
+        is .Ok(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"path\":\"emails\",\"value\":[{\"value\":\"a@example.com\",\"type\":\"work\",\"primary\":true}]}]}")
+        is .Ok(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User\":{\"employeeNumber\":\"123\",\"department\":\"eng\"}}}]}")
+        is .Ok(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber\":\"123\"}}]}")
+        is .Ok(_)
+}
+
+// ---------- differential continuation: store races,
+// key constructors/rotation, metadata, interop ----------
+
+test "differential store race interleavings and handbuilt invariants" {
+    let key_a = SESSION_HASH
+    let key_b = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let key_c = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    // Check-then-act gap, pinned: a contains() that said
+    // "absent" authorizes nothing. The rival insert wins and
+    // the second check-and-insert is the replay verdict.
+    let store = match saml_replay_store_new(4) {
+        .Ok(v) => v,
+        .Err(_) => SamlReplayStore {
+            entries: Vec.new<SamlReplayEntry>(), capacity: 0 },
+    }
+    assert saml_replay_store_contains(store, key_a, NOW)
+        is .Ok(v) && !v
+    assert saml_replay_check_and_insert(
+        mut store, key_a, NOW + 60, NOW) is .Ok(v) && v
+    assert saml_replay_check_and_insert(
+        mut store, key_a, NOW + 60, NOW) is .Ok(v) && !v
+    // A replay cannot extend retention: re-inserting with a
+    // later expiry before the first expiry still refuses,
+    // and the original expiry stands.
+    assert saml_replay_check_and_insert(
+        mut store, key_a, NOW + 3600, NOW + 30) is .Ok(v) && !v
+    assert saml_replay_store_contains(store, key_a, NOW + 60)
+        is .Ok(v) && !v
+    // A full store frees only by expiry, inside the insert:
+    // at the expiry instant the new key records, one second
+    // earlier it refuses full.
+    let small = match saml_replay_store_new(1) {
+        .Ok(v) => v,
+        .Err(_) => SamlReplayStore {
+            entries: Vec.new<SamlReplayEntry>(), capacity: 0 },
+    }
+    assert saml_replay_check_and_insert(
+        mut small, key_a, NOW + 60, NOW) is .Ok(v) && v
+    assert saml_replay_check_and_insert(
+        mut small, key_b, NOW + 120, NOW + 59) is .Err(_)
+    assert saml_replay_check_and_insert(
+        mut small, key_b, NOW + 120, NOW + 60) is .Ok(v) && v
+    // Snapshot divergence is the documented caller-lock
+    // boundary, not a store guarantee: two decoded copies
+    // each record the same key. Multi-process callers must
+    // serialize (file lock / unique constraint); see
+    // docs/INTEROP.md. Pinned so the limit stays honest.
+    let snap = match saml_replay_store_encode(store, NOW) {
+        .Ok(v) => v, .Err(_) => "corrupt",
+    }
+    let copy_one = match saml_replay_store_decode(snap, 4, NOW) {
+        .Ok(v) => v,
+        .Err(_) => SamlReplayStore {
+            entries: Vec.new<SamlReplayEntry>(), capacity: 0 },
+    }
+    let copy_two = match saml_replay_store_decode(snap, 4, NOW) {
+        .Ok(v) => v,
+        .Err(_) => SamlReplayStore {
+            entries: Vec.new<SamlReplayEntry>(), capacity: 0 },
+    }
+    assert saml_replay_check_and_insert(
+        mut copy_one, key_c, NOW + 60, NOW) is .Ok(v) && v
+    assert saml_replay_check_and_insert(
+        mut copy_two, key_c, NOW + 60, NOW) is .Ok(v) && v
+    // Hand-built stores (public fields) cannot encode a file
+    // the decoder would refuse: duplicate live key, retention
+    // past a day, live entries over capacity, capacity out
+    // of range all refuse at encode.
+    let dup = SamlReplayStore { entries: [
+        SamlReplayEntry { key: key_a.clone(), expires_at: NOW + 60 },
+        SamlReplayEntry { key: key_a.clone(), expires_at: NOW + 60 },
+    ], capacity: 10 }
+    assert saml_replay_store_encode(dup, NOW) is .Err(_)
+    let horizon = SamlReplayStore { entries: [
+        SamlReplayEntry { key: key_a.clone(), expires_at: NOW + 86401 },
+    ], capacity: 10 }
+    assert saml_replay_store_encode(horizon, NOW) is .Err(_)
+    let over = SamlReplayStore { entries: [
+        SamlReplayEntry { key: key_a.clone(), expires_at: NOW + 60 },
+        SamlReplayEntry { key: key_b.clone(), expires_at: NOW + 60 },
+    ], capacity: 1 }
+    assert saml_replay_store_encode(over, NOW) is .Err(_)
+    let zero_cap = SamlReplayStore { entries: [
+        SamlReplayEntry { key: key_a.clone(), expires_at: NOW + 60 },
+    ], capacity: 0 }
+    assert saml_replay_store_encode(zero_cap, NOW) is .Err(_)
+    let huge_cap = SamlReplayStore {
+        entries: Vec.new<SamlReplayEntry>(), capacity: 100001 }
+    assert saml_replay_store_encode(huge_cap, NOW) is .Err(_)
+    // An expired duplicate is omitted like any expired
+    // entry; the live one encodes and round-trips.
+    let expired_dup = SamlReplayStore { entries: [
+        SamlReplayEntry { key: key_a.clone(), expires_at: NOW - 5 },
+        SamlReplayEntry { key: key_a.clone(), expires_at: NOW + 60 },
+    ], capacity: 10 }
+    assert saml_replay_store_encode(expired_dup, NOW)
+        is .Ok(v) && v == "v1 ${key_a} ${NOW + 60}\n"
+    // File-form spellings decode refuses: CRLF, tab and
+    // double-space separators, leading-zero and signed
+    // expiry, trailing space, extra field. Exactly one day
+    // of retention is the boundary that still decodes.
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW + 60}\r\n", 10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1\t${key_a} ${NOW + 60}\n", 10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1  ${key_a} ${NOW + 60}\n", 10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1 ${key_a} 0${NOW + 60}\n", 10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1 ${key_a} +${NOW + 60}\n", 10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW + 60} \n", 10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW + 60} extra\n", 10, NOW) is .Err(_)
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW + 86400}\n", 10, NOW)
+        is .Ok(v) && saml_replay_store_len(v) == 1
+    assert saml_replay_store_decode(
+        "v1 ${key_a} ${NOW + 86401}\n", 10, NOW) is .Err(_)
+    // Clock bound above as well as below: a far-future "now"
+    // refuses everywhere and prunes nothing.
+    assert saml_replay_check_and_insert(
+        mut store, key_b, 9223372036854775807,
+        9223372036854775800) is .Err(_)
+    assert saml_replay_store_contains(store, key_a, 4102444801)
+        is .Err(_)
+    assert saml_replay_store_encode(store, 4102444801) is .Err(_)
+    assert saml_replay_store_decode("", 10, 4102444801) is .Err(_)
+    assert saml_replay_store_prune(mut store, 9223372036854775807)
+        == 0
+    assert saml_replay_store_prune(mut store, 0) == 0
+    // Pending interleavings: consuming under the wrong
+    // session burns nothing; the right session consumes
+    // exactly once; a fresh flow for the same session then
+    // stores and returns its own record, never the old one.
+    let pending_store = match saml_pending_store_new(4) {
+        .Ok(v) => v,
+        .Err(_) => SamlPendingStore {
+            entries: Vec.new<SamlPendingRequest>(), capacity: 0 },
+    }
+    assert saml_pending_store_put(
+        mut pending_store, saml_pending(), NOW) is .Ok(_)
+    assert saml_pending_store_consume(mut pending_store, key_b, NOW + 60)
+        is .Ok(v) && v is .None
+    assert saml_pending_store_len(pending_store) == 1
+    assert saml_pending_store_consume(
+        mut pending_store, SESSION_HASH, NOW + 60)
+        is .Ok(v) && !(v is .None)
+    assert saml_pending_store_consume(
+        mut pending_store, SESSION_HASH, NOW + 61)
+        is .Ok(v) && v is .None
+    let fresh = saml_pending()
+    fresh.request_id = "_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq"
+    assert saml_pending_store_put(mut pending_store, fresh, NOW + 61)
+        is .Ok(_)
+    let consumed = saml_pending_store_consume(
+        mut pending_store, SESSION_HASH, NOW + 62)
+    assert consumed is .Ok(v) && match v {
+        .Some(p) => p.request_id == fresh.request_id,
+        .None => false,
+    }
+    // An expired unpruned record does not block a fresh put
+    // for the same session; the put prunes it first.
+    assert saml_pending_store_put(
+        mut pending_store, saml_pending(), NOW) is .Ok(_)
+    fresh.created_at = NOW + 600
+    fresh.expires_at = NOW + 1200
+    assert saml_pending_store_put(
+        mut pending_store, fresh, NOW + 600) is .Ok(_)
+    assert saml_pending_store_len(pending_store) == 1
+    // Consuming one expired record leaves other sessions'
+    // records for prune; it does not sweep the store.
+    let other = saml_pending()
+    other.browser_session_hash = key_b.clone()
+    other.created_at = NOW + 600
+    other.expires_at = NOW + 1200
+    assert saml_pending_store_put(
+        mut pending_store, other, NOW + 600) is .Ok(_)
+    assert saml_pending_store_consume(
+        mut pending_store, SESSION_HASH, NOW + 1200)
+        is .Ok(v) && v is .None
+    assert saml_pending_store_len(pending_store) == 1
+    assert saml_pending_store_prune(mut pending_store, NOW + 1200)
+        == 1
+    assert saml_pending_store_prune(
+        mut pending_store, 9223372036854775807) == 0
+    assert saml_pending_store_put(
+        mut pending_store, saml_pending(), 4102444801) is .Err(_)
+    assert saml_pending_store_consume(
+        mut pending_store, SESSION_HASH, 4102444801) is .Err(_)
+    // Hand-built duplicate pending records: consume burns
+    // both and refuses instead of picking one flow.
+    let dup_pending = SamlPendingStore {
+        entries: [saml_pending(), saml_pending()], capacity: 10 }
+    assert saml_pending_store_consume(
+        mut dup_pending, SESSION_HASH, NOW + 60) is .Err(_)
+    assert saml_pending_store_len(dup_pending) == 0
+}
+
+test "differential scim cursor key rotation and tamper refusals" {
+    let cursor = ScimCursor {
+        tenant_id: "tenant-a", resource_type: "User",
+        position: 2, expires_at: NOW + 3600 }
+    let token = match scim_cursor_encode(ent(7), cursor, "all") {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert token.starts_with("v1.")
+    assert scim_cursor_decode(ent(7), token, "tenant-a", "User",
+        "all", NOW) is .Ok(v) && v.position == 2
+        && v.tenant_id == "tenant-a"
+    // Rotation is a hard cutover (no key id in the token):
+    // the old token refuses under the new key and a new
+    // token refuses under the old key. A caller that needs
+    // an overlap window tries both keys itself; there is
+    // no unsigned or fallback acceptance either way.
+    assert scim_cursor_decode(ent(99), token, "tenant-a", "User",
+        "all", NOW) is .Err(_)
+    let rotated = match scim_cursor_encode(ent(99), cursor, "all") {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert rotated != token
+    assert scim_cursor_decode(ent(7), rotated, "tenant-a", "User",
+        "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(99), rotated, "tenant-a", "User",
+        "all", NOW) is .Ok(_)
+    // Key-material bounds at both ends, encode and decode.
+    let short_key = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 31 { break }
+        short_key.push((i + 1).to_u8())
+        i = i + 1
+    }
+    assert scim_cursor_encode(short_key, cursor, "all") is .Err(_)
+    assert scim_cursor_decode(short_key, token, "tenant-a", "User",
+        "all", NOW) is .Err(_)
+    assert scim_cursor_encode(Vec.new<u8>(), cursor, "all") is .Err(_)
+    let long_key = Vec.new<u8>()
+    i = 0
+    loop {
+        if i >= 1025 { break }
+        long_key.push(((i % 251) + 1).to_u8())
+        i = i + 1
+    }
+    assert scim_cursor_encode(long_key, cursor, "all") is .Err(_)
+    let max_key = Vec.new<u8>()
+    i = 0
+    loop {
+        if i >= 1024 { break }
+        max_key.push(((i % 251) + 1).to_u8())
+        i = i + 1
+    }
+    assert scim_cursor_encode(max_key, cursor, "all") is .Ok(_)
+    // Binding: another tenant, resource, or query scope
+    // (including a case variant) refuses.
+    assert scim_cursor_decode(ent(7), token, "tenant-b", "User",
+        "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7), token, "tenant-a", "Group",
+        "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7), token, "tenant-a", "User",
+        "userName eq \"a@example.com\"", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7), token, "tenant-a", "User",
+        "ALL", NOW) is .Err(_)
+    // Tamper and shape: extended MAC, version bump, missing
+    // or extra segment, padding, whitespace, empty.
+    assert scim_cursor_decode(ent(7), "${token}A", "tenant-a",
+        "User", "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7),
+        swap_all(token, "v1.", "v2."), "tenant-a", "User",
+        "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7), "v1..x", "tenant-a", "User",
+        "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7), "v1.x", "tenant-a", "User",
+        "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7), "v1.x.y.z", "tenant-a",
+        "User", "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7), "${token}=", "tenant-a",
+        "User", "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7), " ${token}", "tenant-a",
+        "User", "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7), "", "tenant-a", "User",
+        "all", NOW) is .Err(_)
+    // Constructor bounds: position and expiry ranges, scope
+    // and tenant and resource spelling.
+    let bad = ScimCursor {
+        tenant_id: "tenant-a", resource_type: "User",
+        position: 0, expires_at: NOW + 3600 }
+    assert scim_cursor_encode(ent(7), bad, "all") is .Err(_)
+    bad.position = 100000002
+    assert scim_cursor_encode(ent(7), bad, "all") is .Err(_)
+    bad.position = 2
+    bad.expires_at = 0
+    assert scim_cursor_encode(ent(7), bad, "all") is .Err(_)
+    bad.expires_at = NOW + 3600
+    bad.tenant_id = "tenant a"
+    assert scim_cursor_encode(ent(7), bad, "all") is .Err(_)
+    bad.tenant_id = "tenant-a"
+    bad.resource_type = "user"
+    assert scim_cursor_encode(ent(7), bad, "all") is .Err(_)
+    assert scim_cursor_encode(ent(7), cursor, "") is .Err(_)
+    assert scim_cursor_encode(ent(7), cursor, "all\nusers")
+        is .Err(_)
+    let long_scope = ""
+    i = 0
+    loop {
+        if i >= 4097 { break }
+        long_scope.push("a")
+        i = i + 1
+    }
+    assert scim_cursor_encode(ent(7), cursor, long_scope) is .Err(_)
+    // Lifetime at decode: expired at the boundary, past,
+    // and over 24 hours refuse; exactly 24 hours decodes.
+    // Encode has no clock, so a token minted already
+    // expired or over-long is refused here, never accepted.
+    assert scim_cursor_decode(ent(7), token, "tenant-a", "User",
+        "all", NOW + 3600) is .Err(_)
+    assert scim_cursor_decode(ent(7), token, "tenant-a", "User",
+        "all", NOW + 3601) is .Err(_)
+    let day = ScimCursor {
+        tenant_id: "tenant-a", resource_type: "User",
+        position: 2, expires_at: NOW + 86400 }
+    let day_token = match scim_cursor_encode(ent(7), day, "all") {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert scim_cursor_decode(ent(7), day_token, "tenant-a",
+        "User", "all", NOW) is .Ok(_)
+    day.expires_at = NOW + 86401
+    let over_token = match scim_cursor_encode(ent(7), day, "all") {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert scim_cursor_decode(ent(7), over_token, "tenant-a",
+        "User", "all", NOW) is .Err(_)
+    assert scim_cursor_decode(ent(7), token, "tenant-a", "User",
+        "all", 0) is .Err(_)
+    assert scim_cursor_decode(ent(7), token, "tenant-a", "User",
+        "all", 4102444801) is .Err(_)
+    // The minted token rides a ListResponse; identical
+    // next/previous cursors refuse.
+    let list = ScimListResponse {
+        total_results: 10, start_index: 1, items_per_page: 1,
+        resources: Vec.new<str>(),
+        next_cursor: token.clone(), previous_cursor: "" }
+    assert scim_list_encode(list) is .Ok(v)
+        && v.contains("\"nextCursor\"")
+    list.previous_cursor = token.clone()
+    assert scim_list_encode(list) is .Err(_)
+}
+
+test "differential config metadata constructor refusals" {
+    // Bracket hosts are IPv6 literals by grammar, not by
+    // charset: garbage, empty, IPvFuture, bad embedded
+    // IPv4, nine groups, triple colon, zone id, and a
+    // bracketed IPv4 all refuse.
+    assert !url_is_secure("https://[not-an-ip]/acs")
+    assert !url_is_secure("https://[]/acs")
+    assert !url_is_secure("https://[v1.fe80::a]/acs")
+    assert !url_is_secure("https://[::ffff:999.1.1.1]/acs")
+    assert !url_is_secure("https://[1:2:3:4:5:6:7:8:9]/acs")
+    assert !url_is_secure("https://[:::]/acs")
+    assert !url_is_secure("https://[fe80::1%25eth0]/acs")
+    assert !url_is_secure("https://[127.0.0.1]/acs")
+    assert !url_is_secure("https://[::1]extra/acs")
+    // Real literals pass; http stays loopback-exact, so an
+    // expanded loopback spelling refuses rather than being
+    // normalized into the allowlist.
+    assert url_is_secure("https://[::1]/acs")
+    assert url_is_secure("http://[::1]/acs")
+    assert url_is_secure("https://[2001:db8::1]/acs")
+    assert url_is_secure("https://[::ffff:192.0.2.1]/acs")
+    assert url_is_secure("https://[2001:db8:0:0:0:0:2:1]/acs")
+    assert !url_is_secure("http://[2001:db8::1]/acs")
+    assert !url_is_secure("http://[0:0:0:0:0:0:0:1]/acs")
+    // Alternate IPv4 spellings browsers resolve as
+    // addresses refuse; only a strict dotted quad passes,
+    // and a numeric DNS label stays a name.
+    assert !url_is_secure("https://999.999.999.999/acs")
+    assert !url_is_secure("https://0x7f.0.0.1/acs")
+    assert !url_is_secure("https://2130706433/acs")
+    assert !url_is_secure("https://127.1/acs")
+    assert !url_is_secure("https://127.000.0.1/acs")
+    assert !url_is_secure("https://0x7f000001/acs")
+    assert url_is_secure("https://192.0.2.10/acs")
+    assert !url_is_secure("http://192.0.2.10/acs")
+    assert url_is_secure("http://127.0.0.1/acs")
+    assert url_is_secure("https://123.example.com/acs")
+    // DNS label grammar: hyphen edges, underscore, and an
+    // over-long label refuse.
+    assert !url_is_secure("https://-evil.example.com/acs")
+    assert !url_is_secure("https://evil-.example.com/acs")
+    assert !url_is_secure("https://evil_host.example.com/acs")
+    let long_label = ""
+    let i: u64 = 0
+    loop {
+        if i >= 64 { break }
+        long_label.push("a")
+        i = i + 1
+    }
+    assert !url_is_secure("https://${long_label}.example.com/acs")
+    // Entity IDs and formats are URIs with a real scheme:
+    // script/data/file schemes in any casing, a bare colon,
+    // an empty remainder, a digit-led scheme, and a
+    // backslash all refuse at construction.
+    let req_id = "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"
+    let sp = saml_sp()
+    sp.entity_id = "javascript:alert(1)"
+    assert saml_authn_request_xml(sp, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    sp.entity_id = "JaVaScRiPt:alert(1)"
+    assert saml_authn_request_xml(sp, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    sp.entity_id = "data:text/html;base64,PHNjcmlwdD4="
+    assert saml_authn_request_xml(sp, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    sp.entity_id = "file:///etc/passwd"
+    assert saml_authn_request_xml(sp, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    sp.entity_id = ":"
+    assert saml_authn_request_xml(sp, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    sp.entity_id = "urn:"
+    assert saml_authn_request_xml(sp, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    sp.entity_id = "1https://app.example.com/saml"
+    assert saml_authn_request_xml(sp, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    sp.entity_id = "https:\\\\app.example.com\\saml"
+    assert saml_authn_request_xml(sp, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    // Federation shapes stay legal: an entity ID with a
+    // query (Google-style) and a URN entity ID.
+    let idp = saml_idp()
+    idp.entity_id = "https://accounts.google.com/o/saml2?idpid=C0123abcd"
+    assert saml_authn_request_xml(saml_sp(), idp, req_id,
+        NOW, false, false) is .Ok(_)
+    idp.entity_id = "urn:federation:example-idp"
+    assert saml_authn_request_xml(saml_sp(), idp, req_id,
+        NOW, false, false) is .Ok(_)
+    // The same scheme policy binds NameID format and the
+    // requested AuthnContext class.
+    let sp2 = saml_sp()
+    sp2.name_id_format = "javascript:alert(1)"
+    assert saml_authn_request_xml(sp2, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    assert saml_authn_request_xml_with_options(saml_sp(),
+        saml_idp(), req_id, NOW, false, false, false,
+        "javascript:alert(1)") is .Err(_)
+    // ACS/SSO URL construction: a query on the SSO URL is
+    // legal interop, on the ACS it refuses; a garbage
+    // bracket ACS refuses, a real IPv6 ACS passes.
+    let idp2 = saml_idp()
+    idp2.sso_url = "https://idp.example.com/sso?tenant=a"
+    assert saml_authn_request_xml(saml_sp(), idp2, req_id,
+        NOW, false, false) is .Ok(_)
+    let sp3 = saml_sp()
+    sp3.acs_url = "https://app.example.com/saml/acs?next=/admin"
+    assert saml_authn_request_xml(sp3, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    sp3.acs_url = "https://[not-an-ip]/saml/acs"
+    assert saml_authn_request_xml(sp3, saml_idp(), req_id,
+        NOW, false, false) is .Err(_)
+    sp3.acs_url = "https://[2001:db8::1]/saml/acs"
+    assert saml_authn_request_xml(sp3, saml_idp(), req_id,
+        NOW, false, false) is .Ok(_)
+    // SCIM meta consistency: lastModified before created
+    // refuses on encode and decode (instants compared, so
+    // an offset spelling of the same instant passes);
+    // a garbage bracket location and a case-variant
+    // resourceType refuse.
+    let user = demo_user()
+    user.meta.created = "2012-01-01T00:00:00Z"
+    user.meta.last_modified = "2011-01-01T00:00:00Z"
+    assert scim_user_encode_public(user) is .Err(_)
+    assert scim_user_decode("{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"userName\":\"a@example.com\",\"meta\":{\"resourceType\":\"User\",\"created\":\"2012-01-01T00:00:00Z\",\"lastModified\":\"2011-01-01T00:00:00Z\"}}")
+        is .Err(_)
+    user.meta.created = "2011-01-01T01:00:00+01:00"
+    user.meta.last_modified = "2011-01-01T00:00:00Z"
+    assert scim_user_encode_public(user) is .Ok(_)
+    let user2 = demo_user()
+    user2.meta.location = "https://[not-an-ip]/v2/Users/1"
+    assert scim_user_encode_public(user2) is .Err(_)
+    user2.meta.location = "https://0x7f.0.0.1/v2/Users/1"
+    assert scim_user_encode_public(user2) is .Err(_)
+    user2.meta.location = ""
+    user2.meta.resource_type = "user"
+    assert scim_user_encode_public(user2) is .Err(_)
+}
+
+test "differential interop shapes without c14n auth" {
+    // The generated AuthnRequest round-trips through the
+    // strict XML parser with its binding fields intact;
+    // no canonicalization or signature is involved.
+    let req_id = "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"
+    let xml = match saml_authn_request_xml_with_options(
+        saml_sp(), saml_idp(), req_id, NOW, true, false, false,
+        "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport") {
+        .Ok(v) => v, .Err(_) => "",
+    }
+    assert xml_parse_document(xml) is .Ok(v)
+        && v.local_name == "AuthnRequest"
+        && (xml_attr(v, "ID") ?? "") == req_id
+        && (xml_attr(v, "Destination") ?? "")
+            == "https://idp.example.com/sso"
+        && (xml_attr(v, "AssertionConsumerServiceURL") ?? "")
+            == "https://app.example.com/saml/acs"
+        && (xml_attr(v, "ProtocolBinding") ?? "")
+            == "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
+        && (xml_attr(v, "ForceAuthn") ?? "") == "true"
+    // Entropy constructors: short, over-long, and
+    // degenerate (all-same-byte) entropy refuse for both
+    // request IDs and RelayState; distinct entropy mints
+    // distinct values in generated form.
+    assert saml_request_id_from_entropy(ent(1)) is .Ok(v)
+        && v.len() == 44 && v.starts_with("_")
+    let same = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        same.push(7)
+        i = i + 1
+    }
+    assert saml_request_id_from_entropy(same) is .Err(_)
+    assert saml_relay_state_from_entropy(same) is .Err(_)
+    let short_ent = Vec.new<u8>()
+    i = 0
+    loop {
+        if i >= 31 { break }
+        short_ent.push((i + 1).to_u8())
+        i = i + 1
+    }
+    assert saml_request_id_from_entropy(short_ent) is .Err(_)
+    assert saml_relay_state_from_entropy(short_ent) is .Err(_)
+    let long_ent = Vec.new<u8>()
+    i = 0
+    loop {
+        if i >= 129 { break }
+        long_ent.push(((i % 251) + 1).to_u8())
+        i = i + 1
+    }
+    assert saml_request_id_from_entropy(long_ent) is .Err(_)
+    assert saml_relay_state_from_entropy(ent(1))
+        is .Ok(a) && saml_relay_state_from_entropy(ent(50))
+            is .Ok(b) && a != b
+    // Browser-session hash constructor bounds.
+    assert saml_browser_session_hash("123456789012345") is .Err(_)
+    assert saml_browser_session_hash("1234567890123456")
+        is .Ok(v) && v.len() == 64
+    assert saml_browser_session_hash("session-id-with\nnewline-1234")
+        is .Err(_)
+    // POST form construction refuses a script action, a
+    // foreign field name, and an oversize document; the
+    // RelayState rides escaped exactly once.
+    assert saml_post_form_html("javascript:alert(1)",
+        "SAMLRequest", xml, "") is .Err(_)
+    assert saml_post_form_html("https://idp.example.com/sso",
+        "SAMLRequest\" onmouseover=\"x", xml, "") is .Err(_)
+    assert saml_post_form_html("https://[not-an-ip]/sso",
+        "SAMLRequest", xml, "") is .Err(_)
+    assert saml_post_form_html("https://idp.example.com/sso",
+        "SAMLRequest", "", "") is .Err(_)
+    assert saml_post_form_html("https://idp.example.com/sso",
+        "SAMLRequest", xml, "relay-1") is .Ok(v)
+        && v.contains("name=\"RelayState\" value=\"relay-1\"")
+}
+
+// ---------- differential: key format/separator aliases ----------
+// The refused-key scan trimmed only space/tab and split only
+// on ./\: , so "password\n", "password\u{a0}", "password;",
+// "x-password", a fullwidth spelling, and an extension-URN
+// key ending "groups\n" all rode through verbatim while a
+// trimming/tokenizing/folding applier read them as the
+// refused attribute. Worse, the segment splitter sliced the
+// key one byte at a time, so any multibyte nested key
+// ("pass<ZWSP>word", and the legitimate "café" alike)
+// trapped on the UTF-8 boundary instead of being checked.
+test "differential scim key format separator alias refusals" {
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    // Whitespace/control/format spellings nested in a value.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"password\\n\":\"x\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"password\\r\":\"x\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"password\\u0000\":\"x\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"password\\u00a0\":\"x\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"pass\\u200bword\":\"x\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"x\\npassword\":\"x\"}}}]}")
+        is .Err(_)
+    // Separator and fullwidth spellings.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"password;\":\"x\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"x-password\":\"x\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"ｐａｓｓｗｏｒｄ\":\"x\"}}}]}")
+        is .Err(_)
+    // Extension-URN keys whose final segment is a core
+    // attribute under a whitespace/separator spelling.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"urn:evil:User:groups\\n\":[{\"value\":\"admins\"}]}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"urn:evil:User:groups;\":[{\"value\":\"admins\"}]}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"urn:evil:User:active\\u200b\":false}}]}")
+        is .Err(_)
+    // The same spellings must not ride a ListResponse resource
+    // verbatim to a client, and whitespace/long-s twins of one
+    // key are duplicates there.
+    let pw_resource = ScimListResponse {
+        total_results: 1, start_index: 1, items_per_page: 1,
+        resources: ["{\"userName\":\"a\",\"password\\n\":\"s3cret\"}"],
+        next_cursor: "", previous_cursor: "",
+    }
+    assert scim_list_encode(pw_resource) is .Err(_)
+    let zw_resource = ScimListResponse {
+        total_results: 1, start_index: 1, items_per_page: 1,
+        resources: ["{\"userName\":\"a\",\"pass\\u200bword\":\"s3cret\"}"],
+        next_cursor: "", previous_cursor: "",
+    }
+    assert scim_list_encode(zw_resource) is .Err(_)
+    let dup_resource = ScimListResponse {
+        total_results: 1, start_index: 1, items_per_page: 1,
+        resources: ["{\"userName\":\"a\",\"userName\\n\":\"victim\"}"],
+        next_cursor: "", previous_cursor: "",
+    }
+    assert scim_list_encode(dup_resource) is .Err(_)
+    let fold_resource = ScimListResponse {
+        total_results: 1, start_index: 1, items_per_page: 1,
+        resources: ["{\"userName\":\"a\",\"uſerName\":\"victim\"}"],
+        next_cursor: "", previous_cursor: "",
+    }
+    assert scim_list_encode(fold_resource) is .Err(_)
+    // Legit multibyte and extension shapes keep working and
+    // no longer trap: a café extension key, an accented
+    // display name, and the enterprise extension attribute.
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"name\",\"value\":{\"givenName\":\"José\",\"café\":\"x\"}}]}")
+        is .Ok(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber\":\"123\"}}]}")
+        is .Ok(_)
+    let legit_resource = ScimListResponse {
+        total_results: 1, start_index: 1, items_per_page: 1,
+        resources: ["{\"userName\":\"a\",\"displayName\":\"José\",\"café\":\"x\"}"],
+        next_cursor: "", previous_cursor: "",
+    }
+    assert scim_list_encode(legit_resource) is .Ok(_)
+}
+
+// Password is write-only: it must not be filterable. The
+// evaluator document omits it, so "password eq null" matched
+// every user, password set or not.
+test "differential filter password writeonly refusals" {
+    let user_urn = "urn:ietf:params:scim:schemas:core:2.0:User"
+    assert scim_filter_parse("password eq \"x\"") is .Err(_)
+    assert scim_filter_parse("password pr") is .Err(_)
+    assert scim_filter_parse("password eq null") is .Err(_)
+    assert scim_filter_parse("not (password pr)") is .Err(_)
+    assert scim_filter_parse(
+        "${user_urn}:password eq \"x\"") is .Err(_)
+    assert scim_filter_parse(
+        "emails[password eq \"x\"]") is .Err(_)
+    assert scim_filter_parse(
+        "emails[type eq \"work\"].password") is .Err(_)
+    // Hand-built graphs addressing password are refused as a
+    // whole, so a surrounding not cannot flip them to a match.
+    let user = demo_user()
+    user.password = "s3cret-value"
+    let eq_null = ScimFilter {
+        nodes: [ScimFilterNode {
+            kind: "compare", attr_path: "password",
+            operator: "eq", value_kind: "null", value_text: "",
+            value_bool: false, sub_attr: "", left: -1, right: -1,
+        }],
+        root: 0,
+    }
+    assert !scim_filter_matches_user(eq_null, user)
+    assert scim_filter_to_string(eq_null) == ""
+    let not_present = ScimFilter {
+        nodes: [
+            ScimFilterNode {
+                kind: "present", attr_path: "password",
+                operator: "pr", value_kind: "", value_text: "",
+                value_bool: false, sub_attr: "",
+                left: -1, right: -1,
+            },
+            ScimFilterNode {
+                kind: "not", attr_path: "", operator: "",
+                value_kind: "", value_text: "",
+                value_bool: false, sub_attr: "",
+                left: 0, right: -1,
+            },
+        ],
+        root: 1,
+    }
+    assert !scim_filter_matches_user(not_present, user)
+    // Legit filters beside them keep working.
+    assert scim_filter_matches_user(
+        filter_ok("userName eq \"bjensen@example.com\""), user)
+    assert scim_filter_matches_user(filter_ok("active pr"), user)
+}
+
+test "audit saml ecdsa uri transforms and duplicate canonical keys" {
+    // The ECDSA SignatureMethod URIs are the xmldsig-more ones;
+    // the 2009/xmldsig11 spellings are not assigned to ECDSA and
+    // must refuse, while a well-shaped ECDSA signature (with
+    // Transforms present) passes presence and fails only at the
+    // unimplemented cryptographic verification boundary.
+    let ecdsa_sig = saml_signature_xml(
+        "_assert1",
+        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",
+        "#_assert1")
+    let ecdsa_sized = ecdsa_sig.replace(
+        std.text.repeat("A", 342), std.text.repeat("A", 86))
+    assert saml_verify(saml_xml_with_signature(ecdsa_sized),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("XML Signature verification is not implemented")
+    let wrong_uri = saml_signature_xml(
+        "_assert1",
+        "http://www.w3.org/2009/xmldsig11#ecdsa-sha256",
+        "#_assert1")
+    assert saml_verify(saml_xml_with_signature(wrong_uri),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("signature method is refused")
+    // Duplicate identity is canonical at every decoded object:
+    // case variants, plain vs core-URN-qualified, and nested
+    // complex-attribute keys are one attribute, not two.
+    let user_urn = "urn:ietf:params:scim:schemas:core:2.0:User"
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"${user_urn}:userName\":\"victim\"}")
+        is .Err(_)
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"name\":{\"givenName\":\"A\",\"GIVENNAME\":\"B\"}}")
+        is .Err(_)
+    assert scim_group_decode(
+        "{\"displayName\":\"g\",\"DISPLAYNAME\":\"victim\"}")
+        is .Err(_)
+    // PatchOp readOnly/password through URN path and nested
+    // object value (audit shapes) stay refused.
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"${user_urn}:groups\",\"value\":[{\"value\":\"admins\"}]}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"name\":{\"${user_urn}:id\":\"chosen\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"userName\":\"a\",\"${user_urn}:USERNAME\":\"victim\"}}]}")
+        is .Err(_)
 }

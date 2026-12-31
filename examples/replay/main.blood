@@ -1,0 +1,107 @@
+namespace sso_replay_example
+
+// Runnable reference: pending-request consume (in-memory) and
+// assertion replay defence (file-backed) for the SAML ACS
+// protocol. Run with: blood run
+//
+// The file store holds an exclusive lock across
+// read -> decode -> check-and-insert -> durable write, so
+// processes on this host cannot interleave into a replay. It
+// does NOT span hosts: behind a load balancer, replace the
+// file with a shared database (unique constraint on the replay
+// key, atomic delete-and-return for the pending record). See
+// replay.blood and docs/INTEROP.md.
+//
+// Fixed clock and key keep the example deterministic: the
+// first run records the assertion, a second run in the same
+// directory reports the replay. A real caller passes its own
+// clock, saml_replay_key(sp_entity_id, response), and
+// saml_replay_expires_at(response, skew) -- and only after a
+// successful production signature verification. This package
+// never accepts a response, so nothing here logs anyone in.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let now: i64 = 1893456000
+    let path = "saml-replay-store.example.txt"
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let expires_at = now + 660
+
+    // 1. Pending request: put once, consume exactly once,
+    //    before verifying the response.
+    let pending_store = match bloodstack_sso.saml_pending_store_new(1000) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("pending store refused: ${m}\n")?
+            return
+        },
+    }
+    let pending = bloodstack_sso.SamlPendingRequest {
+        tenant_id: "tenant-a",
+        idp_entity_id: "https://idp.example.com/entity",
+        sp_entity_id: "https://app.example.com/saml",
+        acs_url: "https://app.example.com/saml/acs",
+        request_id: "_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+        relay_state: "relay-1",
+        browser_session_hash: key.clone(),
+        force_authn: false,
+        created_at: now,
+        expires_at: now + 600,
+    }
+    match bloodstack_sso.saml_pending_store_put(mut pending_store, pending, now) {
+        .Ok(_) => {},
+        .Err(m) => {
+            std.sys.Stdio.write_out("pending put refused: ${m}\n")?
+            return
+        },
+    }
+    let consumed = bloodstack_sso.saml_pending_store_consume(
+        mut pending_store, key, now + 60)
+    let consumed_again = bloodstack_sso.saml_pending_store_consume(
+        mut pending_store, key, now + 61)
+    std.sys.Stdio.write_out(
+        "pending consumed once: ${consumed is .Ok(v) && !(v is .None)}, second consume empty: ${consumed_again is .Ok(v) && v is .None}\n")?
+
+    // 2. Replay store: lock, read, decode strict, check and
+    //    insert, write durable, unlock. A decode failure is
+    //    fail-closed: refuse, never restart from empty.
+    let lock = std.sys.Fs.lock_path(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let text = if std.sys.Fs.exists(path)? {
+        std.sys.Fs.read_text(path)?
+    } else {
+        ""
+    }
+    let store = match bloodstack_sso.saml_replay_store_decode(text, 100000, now) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out(
+                "replay store refused (fail closed): ${m}\n")?
+            return
+        },
+    }
+    let inserted = match bloodstack_sso.saml_replay_check_and_insert(
+        mut store, key, expires_at, now) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out(
+                "replay insert refused (fail closed): ${m}\n")?
+            return
+        },
+    }
+    if !inserted {
+        std.sys.Stdio.write_out(
+            "replay refused: assertion already recorded\n")?
+        return
+    }
+    let encoded = match bloodstack_sso.saml_replay_store_encode(store, now) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out(
+                "replay encode refused (fail closed): ${m}\n")?
+            return
+        },
+    }
+    std.sys.Fs.write_durable(
+        path, bloodstack_sso.bytes_of(encoded), std.os.SyncMode.Stable)?
+    std.sys.Stdio.write_out(
+        "first presentation recorded in ${path}\n")?
+}

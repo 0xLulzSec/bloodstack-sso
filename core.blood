@@ -1,10 +1,10 @@
 namespace bloodstack_sso
 
-// Enterprise single sign-on and provisioning for Blood
-// applications: SCIM 2.0 (RFC 7643/7644) user and group resources
-// with the RFC 7644 filter language, and SAML 2.0 Web Browser SSO
-// service-provider messages, in pure Blood with no dependencies
-// beyond the standard library.
+// SCIM 2.0 (RFC 7643/7644) provisioning and fail-closed SAML 2.0
+// message handling for Blood applications, in pure Blood with no
+// dependencies beyond the standard library. Production sign-in
+// (OIDC/JWKS, refresh tokens, signed SAML verification) is
+// bloodstack-auth, not this package; see the README banner.
 //
 // This package performs no network I/O. The caller owns HTTPS,
 // authentication of the provisioning client, storage, and the
@@ -117,6 +117,217 @@ priv fn has_space_or_control(s: str) -> bool {
     s.contains(" ") || has_control(s)
 }
 
+// Length of the Unicode whitespace / zero-width sequence at pos,
+// or 0. Downstream identity stores that trim with Unicode rules
+// (Python str.strip, Java trim variants, LDAP) collapse an
+// NBSP-edged identity into the plain one; ASCII-only checks miss
+// that spelling, so identity fields refuse these outright.
+priv fn unicode_space_len(s: str, pos: u64) -> u64 {
+    if pos >= s.len() { return 0 }
+    let b0 = s.byte(pos)
+    if b0 == 194 && pos + 1 < s.len() && s.byte(pos + 1) == 160 {
+        return 2
+    }
+    if pos + 2 >= s.len() { return 0 }
+    let b1 = s.byte(pos + 1)
+    let b2 = s.byte(pos + 2)
+    // U+1680, U+2000..U+200D, U+202F, U+205F, U+2060, U+3000, U+FEFF
+    if b0 == 225 && b1 == 154 && b2 == 128 { return 3 }
+    if b0 == 226 && b1 == 128 && b2 >= 128 && b2 <= 141 { return 3 }
+    if b0 == 226 && b1 == 128 && b2 == 175 { return 3 }
+    if b0 == 226 && b1 == 129 && (b2 == 159 || b2 == 160) { return 3 }
+    if b0 == 227 && b1 == 128 && b2 == 128 { return 3 }
+    if b0 == 239 && b1 == 187 && b2 == 191 { return 3 }
+    0
+}
+
+priv fn has_unicode_space_or_zw(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if unicode_space_len(s, i) > 0 { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Format characters that change how an identity renders or
+// tokenizes downstream without changing its bytes here:
+// zero-width and Unicode-space characters anywhere (not only at
+// the edges), bidi controls (U+061C, U+202A..U+202E,
+// U+2066..U+2069), line/paragraph separators, the soft hyphen,
+// Mongolian vowel separator, variation selectors, tag
+// characters, and C1 controls (U+0080..U+009F, where U+0085 NEL
+// is a line break to some stacks). "adm<ZWSP>ins" must not be a
+// second spelling of a group a downstream store strips to
+// "admins".
+priv fn has_identity_format_char(s: str) -> bool {
+    if has_unicode_space_or_zw(s) { return true }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b0 = s.byte(i)
+        if b0 == 194 && i + 1 < s.len() {
+            let b1 = s.byte(i + 1)
+            if (b1 >= 128 && b1 <= 159) || b1 == 173 { return true }
+        }
+        if b0 == 216 && i + 1 < s.len() && s.byte(i + 1) == 156 {
+            return true
+        }
+        if i + 2 < s.len() {
+            let b1 = s.byte(i + 1)
+            let b2 = s.byte(i + 2)
+            // U+2028, U+2029, U+202A..U+202E
+            if b0 == 226 && b1 == 128 && b2 >= 168 && b2 <= 174 {
+                return true
+            }
+            // U+2066..U+2069
+            if b0 == 226 && b1 == 129 && b2 >= 166 && b2 <= 169 {
+                return true
+            }
+            // U+180E, U+FE00..U+FE0F
+            if b0 == 225 && b1 == 160 && b2 == 142 { return true }
+            if b0 == 239 && b1 == 184 && b2 >= 128 && b2 <= 143 {
+                return true
+            }
+        }
+        // Tag characters U+E0000..U+E007F: F3 A0 80..81 xx.
+        if b0 == 243 && i + 3 < s.len() && s.byte(i + 1) == 160
+            && s.byte(i + 2) <= 129 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn has_unicode_space_edge(s: str) -> bool {
+    if unicode_space_len(s, 0) > 0 { return true }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let n = unicode_space_len(s, i)
+        if n > 0 && i + n == s.len() { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Strict dotted-quad IPv4: four decimal octets, no leading
+// zeros (a leading zero is an octal spelling to some parsers,
+// so "127.000.0.1" is a second spelling of loopback).
+priv fn valid_ipv4_literal(s: str) -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= parts.len() { break }
+        let part = parts[i]
+        if part.is_empty() || part.len() > 3 { return false }
+        if part.len() > 1 && part.byte(0) == 48 { return false }
+        let j: u64 = 0
+        loop {
+            if j >= part.len() { break }
+            let b = part.byte(j)
+            if b < 48 || b > 57 { return false }
+            j = j + 1
+        }
+        let value = std.num.parse_u64(part) ?? 256
+        if value > 255 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Group count of one side of an IPv6 literal, or -1 when
+// invalid. Each group is 1-4 hex digits; an embedded
+// dotted-quad counts as two groups and may appear only as
+// the final group of the whole address.
+priv fn ipv6_side_groups(side: str, ipv4_allowed: bool) -> i64 {
+    if side.is_empty() { return 0 }
+    let groups = side.split(":")
+    let total: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= groups.len() { break }
+        let group = groups[i]
+        if group.contains(".") {
+            if !ipv4_allowed || i + 1 != groups.len()
+                || !valid_ipv4_literal(group) {
+                return -1
+            }
+            total = total + 2
+        } else {
+            if group.is_empty() || group.len() > 4 { return -1 }
+            let j: u64 = 0
+            loop {
+                if j >= group.len() { break }
+                if hex_val(group.byte(j)) < 0 { return -1 }
+                j = j + 1
+            }
+            total = total + 1
+        }
+        i = i + 1
+    }
+    total
+}
+
+// An IPv6 literal without its brackets, by grammar rather
+// than by charset: at most one "::" compression, exactly
+// eight groups without it, at most seven explicit groups
+// with it. A charset-only check accepted "[not-an-ip]",
+// "[]", "[v1.fe80::a]", and "[::ffff:999.1.1.1]" as hosts
+// that every real URL parser then refused or read
+// differently. Zone ids ("[fe80::1%25eth0]") stay refused:
+// the "%" is not a hex digit.
+priv fn valid_ipv6_literal(inner: str) -> bool {
+    if inner.is_empty() { return false }
+    let compression = (try inner.find("::")).ok()
+    if compression is .Some(idx) {
+        let right = inner[idx + 2..inner.len()]
+        if right.contains("::") { return false }
+        let left_groups = ipv6_side_groups(inner[0..idx], false)
+        let right_groups = ipv6_side_groups(right, true)
+        if left_groups < 0 || right_groups < 0 { return false }
+        return left_groups + right_groups <= 7
+    }
+    ipv6_side_groups(inner, true) == 8
+}
+
+// True when every label is a decimal number or a 0x hex
+// number: the alternate IPv4 spellings ("2130706433",
+// "0x7f.0.0.1", "127.1", "999.999.999.999") that browsers
+// resolve as addresses while a hostname check waves them
+// through as names. Only a strict dotted quad may pass.
+priv fn numeric_host_spelling(host: str) -> bool {
+    let labels = host.split(".")
+    let i: u64 = 0
+    loop {
+        if i >= labels.len() { break }
+        let label = labels[i]
+        if label.is_empty() { return false }
+        let start: u64 = 0
+        if label.len() > 2 && label.byte(0) == 48
+            && (label.byte(1) == 120 || label.byte(1) == 88) {
+            start = 2
+        }
+        let j = start
+        loop {
+            if j >= label.len() { break }
+            let b = label.byte(j)
+            let ok = if start == 2 {
+                hex_val(b) >= 0
+            } else {
+                b >= 48 && b <= 57
+            }
+            if !ok { return false }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
 // Returns "" when valid, else a reason. Only https is accepted,
 // plus http on loopback hosts for local development. Fragments,
 // userinfo, spaces, and controls are refused.
@@ -146,6 +357,9 @@ priv fn secure_url_error(url: str, allow_query: bool) -> str {
         let close = (try authority.find("]")).ok()
         if close is .None { return "url host is malformed" }
         let ci = close ?? 0
+        if !valid_ipv6_literal(authority[1..ci]) {
+            return "url host is malformed"
+        }
         host = authority[0..ci + 1].clone()
         let tail = authority[ci + 1..authority.len()]
         if !tail.is_empty() {
@@ -175,6 +389,21 @@ priv fn secure_url_error(url: str, allow_query: bool) -> str {
             i = i + 1
         }
         if host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+            return "url host is malformed"
+        }
+        if host.len() > 253 { return "url host is malformed" }
+        let labels = host.split(".")
+        let li: u64 = 0
+        loop {
+            if li >= labels.len() { break }
+            let label = labels[li]
+            if label.is_empty() || label.len() > 63
+                || label.starts_with("-") || label.ends_with("-") {
+                return "url host is malformed"
+            }
+            li = li + 1
+        }
+        if numeric_host_spelling(host) && !valid_ipv4_literal(host) {
             return "url host is malformed"
         }
     }
@@ -247,7 +476,16 @@ priv fn json_object_error(json: str, cap: u64) -> str {
         let j = i + 1
         loop {
             if j >= keys.len() { break }
-            if keys[i] == keys[j] { return "json has a duplicate key" }
+            // SCIM attribute names are case-insensitive, so
+            // {"userName":"a","USERNAME":"b"} is a duplicate,
+            // not two attributes one of which is dropped. The
+            // canonical identity also collapses plain vs
+            // core-URN-qualified and padded/format spellings of
+            // one attribute, matching the recursive PatchOp scan.
+            if json_key_canonical(keys[i])
+                == json_key_canonical(keys[j]) {
+                return "json has a duplicate key"
+            }
             j = j + 1
         }
         i = i + 1
@@ -255,40 +493,61 @@ priv fn json_object_error(json: str, cap: u64) -> str {
     ""
 }
 
+// The actual key as written, matched case-insensitively: a
+// client sending "ACTIVE":false or "username" addresses the
+// same SCIM attribute and must not be silently dropped while a
+// differently-cased twin is honoured. Case-variant duplicates
+// are refused by json_object_error before this runs.
+priv fn json_resolve_key(keys: Vec<str>, key: str) -> Option<str> {
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        if ascii_lower(keys[i]) == ascii_lower(key) {
+            return .Some(keys[i].clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
 priv fn json_str_field(json: str, keys: Vec<str>, key: str, required: bool) -> Result<Option<str>, str> {
-    if !keys.contains(key) {
+    let resolved = json_resolve_key(keys, key)
+    if resolved is .None {
         if required { return .Err("json field is absent: ${key}") }
         return .Ok(.None)
     }
     let cur = std.json.Cursor.new(bytes_of(json))
-    let v = (try cur.opt_str(key)).ok() ?? .None
+    let v = (try cur.opt_str(resolved ?? key)).ok() ?? .None
     if v is .None { return .Err("json field must be a string: ${key}") }
     .Ok(v)
 }
 
 priv fn json_bool_field(json: str, keys: Vec<str>, key: str) -> Result<Option<bool>, str> {
-    if !keys.contains(key) { return .Ok(.None) }
+    let resolved = json_resolve_key(keys, key)
+    if resolved is .None { return .Ok(.None) }
     let cur = std.json.Cursor.new(bytes_of(json))
-    let v = (try cur.opt_bool(key)).ok() ?? .None
+    let v = (try cur.opt_bool(resolved ?? key)).ok() ?? .None
     if v is .None { return .Err("json field must be a boolean: ${key}") }
     .Ok(v)
 }
 
 priv fn json_i64_field(json: str, keys: Vec<str>, key: str, required: bool) -> Result<Option<i64>, str> {
-    if !keys.contains(key) {
+    let resolved = json_resolve_key(keys, key)
+    if resolved is .None {
         if required { return .Err("json field is absent: ${key}") }
         return .Ok(.None)
     }
     let cur = std.json.Cursor.new(bytes_of(json))
-    let v = (try cur.opt_i64(key)).ok() ?? .None
+    let v = (try cur.opt_i64(resolved ?? key)).ok() ?? .None
     if v is .None { return .Err("json field must be an integer: ${key}") }
     .Ok(v)
 }
 
 priv fn json_str_array_field(json: str, keys: Vec<str>, key: str) -> Result<Option<Vec<str>>, str> {
-    if !keys.contains(key) { return .Ok(.None) }
+    let resolved = json_resolve_key(keys, key)
+    if resolved is .None { return .Ok(.None) }
     let cur = std.json.Cursor.new(bytes_of(json))
-    let field = (try cur.opt_field(key)).ok() ?? .None
+    let field = (try cur.opt_field(resolved ?? key)).ok() ?? .None
     if field is .None { return .Err("json field is unreadable: ${key}") }
     let arr = match field { .Some(v) => v, .None => cur }
     let kind = (try arr.kind()).ok() ?? .Null
@@ -309,9 +568,10 @@ priv fn json_str_array_field(json: str, keys: Vec<str>, key: str) -> Result<Opti
 // Raw JSON text of one field value, for nested objects. The value
 // is re-validated by the caller with json_object_error.
 priv fn json_field_raw(json: str, keys: Vec<str>, key: str) -> Result<Option<str>, str> {
-    if !keys.contains(key) { return .Ok(.None) }
+    let resolved = json_resolve_key(keys, key)
+    if resolved is .None { return .Ok(.None) }
     let cur = std.json.Cursor.new(bytes_of(json))
-    let field = (try cur.opt_field(key)).ok() ?? .None
+    let field = (try cur.opt_field(resolved ?? key)).ok() ?? .None
     if field is .None { return .Err("json field is unreadable: ${key}") }
     let node = match field { .Some(v) => v, .None => cur }
     let raw = (try node.raw()).ok()
@@ -327,9 +587,10 @@ priv fn json_field_raw(json: str, keys: Vec<str>, key: str) -> Result<Option<str
 
 // Raw JSON text of each element of an array field.
 priv fn json_array_items(json: str, keys: Vec<str>, key: str) -> Result<Option<Vec<str>>, str> {
-    if !keys.contains(key) { return .Ok(.None) }
+    let resolved = json_resolve_key(keys, key)
+    if resolved is .None { return .Ok(.None) }
     let cur = std.json.Cursor.new(bytes_of(json))
-    let field = (try cur.opt_field(key)).ok() ?? .None
+    let field = (try cur.opt_field(resolved ?? key)).ok() ?? .None
     if field is .None { return .Err("json field is unreadable: ${key}") }
     let arr = match field { .Some(v) => v, .None => cur }
     let kind = (try arr.kind()).ok() ?? .Null
@@ -375,6 +636,45 @@ priv fn ascii_lower(s: str) -> str {
 
 priv fn eq_ignore_case(a: str, b: str) -> bool {
     ascii_lower(a) == ascii_lower(b)
+}
+
+// Unicode simple case folding for attribute *values* (filter
+// comparison, tenant uniqueness keys, duplicate identity
+// values). ASCII-only folding made "BJÖRN@x" and "björn@x" two
+// identities here while a Unicode-folding IdP sees one, so a
+// filter missed the account and a second account could be
+// provisioned under the other spelling. Protocol identifiers
+// (JSON keys, operators, patch roots) stay ASCII-folded above:
+// folding those would let "uſerName" address userName.
+//
+// Simple (1:1) folding only: ß does not expand to "ss" and the
+// ﬀ ligature does not expand to "ff", consistently everywhere
+// this is used. std.text.lower_char supplies the lowercase
+// mapping; the codepoints whose simple fold differs from their
+// lowercase are mapped explicitly (µ->μ, ſ->s, ς->σ, U+0345 and
+// U+1FBE ->ι; K->k and Å->å already come from lower_char).
+// U+0130 (İ) is kept distinct: std lower maps it to "i", which
+// would merge the Turkish dotted capital with ASCII i/I.
+priv fn case_fold(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 304 {
+            out.push(std.text.from_scalar(u))
+        } else if u == 181 {
+            out.push(std.text.from_scalar(956))
+        } else if u == 383 {
+            out.push("s")
+        } else if u == 962 {
+            out.push(std.text.from_scalar(963))
+        } else if u == 837 || u == 8126 {
+            out.push(std.text.from_scalar(953))
+        } else {
+            let lowered: u32 = std.text.lower_char(c)
+            out.push(std.text.from_scalar(lowered))
+        }
+    }
+    out
 }
 
 // ---------- tenant scope, constant-time compare, safe refs ----------
@@ -423,8 +723,13 @@ priv fn safe_ref_url_error(url: str, field: str) -> str {
         return "scim: ${field} is not a safe reference"
     }
     if url.starts_with("/") {
-        if url.starts_with("//") {
+        if url.starts_with("//") || url.contains("//") {
             return "scim: ${field} must not be protocol-relative"
+        }
+        // /%2f%2fevil and friends: a caller that percent-decodes
+        // before navigating turns this into //evil.
+        if url.starts_with("/%") {
+            return "scim: ${field} must not start with an encoded separator"
         }
         return ""
     }
@@ -443,6 +748,221 @@ priv fn safe_ref_url_error(url: str, field: str) -> str {
 priv struct JsonScan {
     input: str
     pos: u64
+    // Object keys (lowercased) refused at any depth, for values
+    // carried verbatim: a PatchOp value must not smuggle a
+    // readOnly/credential key nested inside a complex attribute,
+    // and a ListResponse resource must not carry a password.
+    // Matching is alias-aware (see json_key_alias_segments):
+    // URN-qualified, dotted, padded, and foreign-URN spellings
+    // of a refused key are refused too, recursively.
+    refused_keys: Vec<str>
+    // Object depth at and below which an alias spelling of any
+    // core attribute root is refused (-1 disables). PatchOp
+    // values set this to 0 for an explicit path (the value
+    // object holds sub-attributes, never core roots) and 1 for
+    // a pathless value (top-level core keys are the patch,
+    // alias keys below them are smuggling).
+    core_alias_min_obj_depth: i64
+}
+
+// Trim every whitespace spelling a downstream stack trims:
+// ASCII space/tab/LF/CR and other controls, plus Unicode
+// space (NBSP, U+2000..U+200D, U+3000, U+FEFF, ...). Trimming
+// only space/tab let "password\n" and "password\u{a0}" past
+// the refused-key scan below while a trimming applier still
+// read them as the password attribute.
+priv fn json_key_trim(s: str) -> str {
+    let start: u64 = 0
+    loop {
+        if start >= s.len() { break }
+        let b = s.byte(start)
+        let space_len = unicode_space_len(s, start)
+        if space_len > 0 { start = start + space_len }
+        else if b <= 32 || b == 127 { start = start + 1 }
+        else { break }
+    }
+    let end = s.len()
+    loop {
+        if end <= start { break }
+        let b = s.byte(end - 1)
+        if b <= 32 || b == 127 { end = end - 1 }
+        else if end >= start + 2 && s.byte(end - 2) == 194
+            && b == 160 {
+            end = end - 2
+        } else if end >= start + 3
+            && unicode_space_len(s, end - 3) == 3 {
+            end = end - 3
+        } else { break }
+    }
+    s[start..end].clone()
+}
+
+// Format/space codepoints stripped when canonicalizing a key
+// segment for refused/duplicate comparison: controls, C1,
+// soft hyphen, bidi and line/paragraph separators, zero-width
+// and Unicode space, variation selectors, tag characters.
+// "pass<ZWSP>word" is one spelling of password to a stack
+// that strips format characters, so it is refused as one.
+priv fn json_key_format_cp(u: u32) -> bool {
+    u < 32 || u == 127 || (u >= 128 && u <= 159) || u == 173
+        || u == 1564 || u == 5760 || u == 6158
+        || (u >= 8192 && u <= 8205)
+        || (u >= 8232 && u <= 8238) || u == 8239 || u == 8287
+        || u == 8288 || (u >= 8294 && u <= 8297) || u == 12288
+        || (u >= 65024 && u <= 65039) || u == 65279
+        || (u >= 917504 && u <= 917631)
+}
+
+// Canonical form of one key segment: format/space codepoints
+// removed, fullwidth ASCII folded to ASCII (an NFKC stack
+// reads the fullwidth spelling as the plain name), then
+// Unicode simple case folding (so the long-s spelling folds
+// to the plain name too). Used only to refuse or deduplicate
+// keys, never to accept a spelling as an attribute.
+priv fn json_key_canonical_segment(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if json_key_format_cp(u) { continue }
+        if u >= 65281 && u <= 65374 {
+            out.push(std.text.from_scalar(u - 65248))
+        } else {
+            out.push(std.text.from_scalar(u))
+        }
+    }
+    case_fold(out)
+}
+
+// The attribute-name tail of a JSON object key, lowercased: a
+// core schema URN prefix (any case) is stripped to the named
+// attribute, any other qualified key reduces to its final
+// colon segment (so the "schemas" segment of an extension URN
+// is not mistaken for the schemas attribute), and a plain key
+// is itself.
+priv fn json_key_alias_tail(key: str) -> str {
+    let lower = json_key_trim(ascii_lower(key))
+    let user_prefix = "${ascii_lower(SCIM_USER_SCHEMA)}:"
+    if lower.starts_with(user_prefix) {
+        return lower[user_prefix.len()..lower.len()].clone()
+    }
+    let group_prefix = "${ascii_lower(SCIM_GROUP_SCHEMA)}:"
+    if lower.starts_with(group_prefix) {
+        return lower[group_prefix.len()..lower.len()].clone()
+    }
+    if lower.contains(":") {
+        let parts = lower.split(":")
+        return json_key_trim(parts[parts.len() - 1])
+    }
+    lower
+}
+
+// Alias segments of a key tail, split on every separator a
+// downstream applier might tokenize on (any ASCII punctuation,
+// whitespace, or control: dot, slash, backslash, colon,
+// semicolon, bracket, hyphen, underscore, newline, ...), each
+// segment canonicalized: "x.password", "password\n",
+// "x-password", and "urn:evil:password" all yield "password".
+// The joined form (separators removed) is included too, so a
+// separator or format character inside the name itself
+// ("pass-word", "pass<ZWSP>word") cannot hide it either.
+// Segments are sliced between ASCII separator indices, never
+// byte by byte: slicing a multibyte key one byte at a time
+// trapped on the UTF-8 boundary, so any non-ASCII nested key
+// (a legitimate "café" extension key included) crashed the
+// scan instead of being checked.
+priv fn json_key_alias_segments(key: str) -> Vec<str> {
+    let tail = json_key_alias_tail(key)
+    let segments = Vec.new<str>()
+    let joined = ""
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i > tail.len() { break }
+        let is_sep = i == tail.len()
+        if !is_sep {
+            let b = tail.byte(i)
+            is_sep = !((b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b >= 128)
+        }
+        if is_sep {
+            if i > seg_start {
+                let raw = tail[seg_start..i].clone()
+                joined.push(raw)
+                let segment = json_key_canonical_segment(raw)
+                if !segment.is_empty()
+                    && !segments.contains(segment) {
+                    segments.push(segment)
+                }
+            }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+    let joined_canonical = json_key_canonical_segment(joined)
+    if !joined_canonical.is_empty()
+        && !segments.contains(joined_canonical) {
+        segments.push(joined_canonical)
+    }
+    if segments.is_empty() { segments.push("") }
+    segments
+}
+
+priv fn json_key_refused_alias(key: str, refused: Vec<str>) -> bool {
+    let segments = json_key_alias_segments(key)
+    let i: u64 = 0
+    loop {
+        if i >= segments.len() { break }
+        if refused.contains(segments[i]) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// True when a key is an alias spelling (qualified, dotted,
+// slashed, or padded) of a core attribute root. A plain core
+// name is not an alias: extension objects may carry one, and
+// readOnly/password plain names are refused separately.
+priv fn json_key_core_alias(key: str) -> bool {
+    // A plain core name canonicalizes to exactly its lowercase
+    // spelling; anything else that still yields a core segment
+    // (qualified, dotted, padded with any whitespace spelling,
+    // separator- or format-char-split) is an alias form.
+    let segments0 = json_key_alias_segments(key)
+    let alias_form = segments0.len() != 1
+        || segments0[0] != ascii_lower(key)
+    if !alias_form { return false }
+    let segments = json_key_alias_segments(key)
+    let i: u64 = 0
+    loop {
+        if i >= segments.len() { break }
+        if scim_core_attr_root(segments[i]) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Canonical identity for duplicate detection: plain and
+// core-URN-qualified spellings of one attribute are the same
+// key ("userName" vs "urn:...:User:userName"), while an
+// extension-URN key keeps its full identity.
+priv fn json_key_canonical(key: str) -> str {
+    let lower = json_key_trim(ascii_lower(key))
+    let user_prefix = "${ascii_lower(SCIM_USER_SCHEMA)}:"
+    if lower.starts_with(user_prefix) {
+        return json_key_canonical_segment(
+            lower[user_prefix.len()..lower.len()].clone())
+    }
+    let group_prefix = "${ascii_lower(SCIM_GROUP_SCHEMA)}:"
+    if lower.starts_with(group_prefix) {
+        return json_key_canonical_segment(
+            lower[group_prefix.len()..lower.len()].clone())
+    }
+    // Whitespace/format/fullwidth/long-s spellings of one key
+    // are the same key: {"userName":..., "userName\n":...}
+    // and the long-s twin are duplicates, not two attributes
+    // a trimming/folding stack would collapse into one.
+    json_key_canonical_segment(lower)
 }
 
 priv fn JsonScan.skip_ws(mut s: JsonScan) {
@@ -497,9 +1017,33 @@ priv fn JsonScan.scan_string(mut s: JsonScan) -> Result<str, str> {
                 j = j + 1
             }
             s.pos = s.pos + 4
-            // Lone surrogates cannot equal a literal key byte
-            // sequence; encode them as U+FFFD for comparison.
-            let effective = if cp >= 55296 && cp <= 57343 { 65533 } else { cp }
+            // A surrogate pair must decode to the same key as
+            // the literal character, or {"<emoji>":1,
+            // "\ud83d\ude00":2} slips past duplicate detection.
+            // Lone surrogates encode as U+FFFD for comparison.
+            let effective = cp
+            if cp >= 55296 && cp <= 56319
+                && s.pos + 7 < s.input.len()
+                && s.input.byte(s.pos + 2) == 92
+                && s.input.byte(s.pos + 3) == 117 {
+                let low: i64 = 0
+                let lj: u64 = 0
+                let low_ok = true
+                loop {
+                    if lj >= 4 { break }
+                    let hv = hex_val(s.input.byte(s.pos + 4 + lj))
+                    if hv < 0 { low_ok = false }
+                    low = low * 16 + hv
+                    lj = lj + 1
+                }
+                if low_ok && low >= 56320 && low <= 57343 {
+                    effective = 65536 + (cp - 55296) * 1024 + (low - 56320)
+                    s.pos = s.pos + 6
+                }
+            }
+            if effective >= 55296 && effective <= 57343 {
+                effective = 65533
+            }
             if effective == 0 {
                 out.push(0)
             } else {
@@ -517,7 +1061,7 @@ priv fn JsonScan.scan_string(mut s: JsonScan) -> Result<str, str> {
     str_of_bytes(out)
 }
 
-priv fn JsonScan.scan_value(mut s: JsonScan, depth: u64) -> Result<(), str> {
+priv fn JsonScan.scan_value(mut s: JsonScan, depth: u64, obj_depth: i64) -> Result<(), str> {
     if depth > 32 { return .Err("json nesting is too deep") }
     s.skip_ws()
     if s.pos >= s.input.len() { return .Err("json value is absent") }
@@ -534,17 +1078,25 @@ priv fn JsonScan.scan_value(mut s: JsonScan, depth: u64) -> Result<(), str> {
             s.skip_ws()
             let key_r = s.scan_string()
             let key = match key_r { .Ok(v) => v, .Err(m) => return .Err(m) }
-            if keys.contains(key) {
+            if keys.contains(json_key_canonical(key)) {
                 return .Err("json has a duplicate key")
             }
-            keys.push(key)
+            if json_key_refused_alias(key, s.refused_keys) {
+                return .Err("json holds a refused key ${key}")
+            }
+            if s.core_alias_min_obj_depth >= 0
+                && obj_depth >= s.core_alias_min_obj_depth
+                && json_key_core_alias(key) {
+                return .Err("json holds a core attribute alias key ${key}")
+            }
+            keys.push(json_key_canonical(key))
             if keys.len() > 512 { return .Err("json object holds too many keys") }
             s.skip_ws()
             if s.pos >= s.input.len() || s.input.byte(s.pos) != 58 {
                 return .Err("json object entry is malformed")
             }
             s.pos = s.pos + 1
-            let v_r = s.scan_value(depth + 1)
+            let v_r = s.scan_value(depth + 1, obj_depth + 1)
             match v_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
             s.skip_ws()
             if s.pos < s.input.len() && s.input.byte(s.pos) == 44 {
@@ -568,7 +1120,7 @@ priv fn JsonScan.scan_value(mut s: JsonScan, depth: u64) -> Result<(), str> {
         }
         let count: u64 = 0
         loop {
-            let v_r = s.scan_value(depth + 1)
+            let v_r = s.scan_value(depth + 1, obj_depth)
             match v_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
             count = count + 1
             if count > 4096 { return .Err("json array holds too many values") }
@@ -606,9 +1158,8 @@ priv fn JsonScan.scan_value(mut s: JsonScan, depth: u64) -> Result<(), str> {
     .Ok(())
 }
 
-priv fn json_duplicate_key_error(json: str) -> str {
-    let scan = JsonScan { input: json.clone(), pos: 0 }
-    let r = scan.scan_value(0)
+priv fn json_scan_error(mut scan: JsonScan) -> str {
+    let r = scan.scan_value(0, 0)
     match r {
         .Ok(_) => {
             scan.skip_ws()
@@ -619,4 +1170,28 @@ priv fn json_duplicate_key_error(json: str) -> str {
         },
         .Err(m) => m,
     }
+}
+
+priv fn json_refused_key_error(json: str, refused_keys: Vec<str>) -> str {
+    json_scan_error(mut JsonScan {
+        input: json.clone(), pos: 0,
+        refused_keys: refused_keys.clone(),
+        core_alias_min_obj_depth: -1 })
+}
+
+// Recursive PatchOp value scan: readOnly/password alias keys
+// refused at any depth, core-attribute alias keys refused
+// below the addressed attribute (explicit path) or below the
+// top-level attribute object (pathless).
+priv fn json_patch_value_key_error(json: str, pathless: bool) -> str {
+    json_scan_error(mut JsonScan {
+        input: json.clone(), pos: 0,
+        refused_keys: ["id", "meta", "groups", "schemas", "password"],
+        core_alias_min_obj_depth: if pathless { 1 } else { 0 } })
+}
+
+priv fn json_duplicate_key_error(json: str) -> str {
+    json_scan_error(mut JsonScan {
+        input: json.clone(), pos: 0, refused_keys: Vec.new<str>(),
+        core_alias_min_obj_depth: -1 })
 }

@@ -1,0 +1,468 @@
+namespace bloodstack_sso
+
+// Reference one-time stores for the SAML ACS protocol: the
+// pending-request consume store and the assertion replay store.
+//
+// These are deliberately small, pure, in-memory reference
+// implementations. They perform no I/O (this package has no
+// filesystem capability), so the caller owns persistence and,
+// crucially, atomicity across processes and instances:
+//
+//   * Single process: hold one store behind the same lock that
+//     serializes ACS handling. check-and-insert and consume are
+//     each one call, so there is no check-then-act gap inside
+//     the call; the race to close is two callers interleaving
+//     around it, which the caller's lock (or a database unique
+//     constraint / atomic delete) must prevent.
+//   * File example (examples/replay): an exclusive file lock is
+//     held across read -> decode -> check-and-insert -> durable
+//     write, which serializes processes on one host only.
+//   * Multiple hosts: neither store here is sufficient. Use a
+//     shared database: INSERT with a unique constraint on the
+//     replay key (conflict = replay, no session) and
+//     DELETE ... RETURNING (or equivalent) for the pending
+//     record. A per-process or per-host store behind a load
+//     balancer is a replay waiting for the second instance.
+//
+// Protocol order (see saml_replay_key): consume the pending
+// record by browser-session hash atomically BEFORE verifying,
+// so a failed verify still burns it; only after a successful
+// production signature verification, check-and-insert the
+// replay key atomically before (or in the same transaction as)
+// creating the rotated session; insert nothing on a failed
+// verify, so a damaged assertion cannot poison the ID of a
+// later valid one.
+//
+// Fail-closed rules shared by both stores: malformed keys,
+// non-positive clocks, already-expired inserts, and retention
+// horizons past one day are refused; a full store refuses new
+// entries instead of evicting unexpired ones (eviction would
+// reopen the replay window); expired entries are the only ones
+// ever pruned, and pruning never happens before expiry.
+
+pub struct SamlReplayEntry {
+    pub key: str
+    pub expires_at: i64
+}
+
+pub struct SamlReplayStore {
+    pub entries: Vec<SamlReplayEntry>
+    pub capacity: u64
+}
+
+pub struct SamlPendingStore {
+    pub entries: Vec<SamlPendingRequest>
+    pub capacity: u64
+}
+
+// One day bounds retention poisoning: a verified assertion's
+// replay expiry is its Conditions/subject window (capped at
+// 600s by verify) plus clock skew (capped at 120s), so a
+// horizon past a day cannot come from this profile and would
+// only pin store capacity.
+const REPLAY_MAX_RETENTION_SECONDS: i64 = 86400
+const REPLAY_MAX_CAPACITY: u64 = 100000
+
+priv fn replay_capacity_error(capacity: u64) -> str {
+    if capacity == 0 || capacity > REPLAY_MAX_CAPACITY {
+        return "saml: store capacity is out of range"
+    }
+    ""
+}
+
+// Replay keys and browser-session hashes are SHA-256 hex:
+// exactly 64 lowercase hex characters, nothing else. Accepting
+// other spellings (uppercase, prefixed, truncated) would let
+// one assertion occupy two keys and replay under the other.
+priv fn replay_key_error(key: str) -> str {
+    if key.len() != 64 {
+        return "saml: replay key is malformed"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= key.len() { break }
+        let b = key.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok {
+            return "saml: replay key is malformed"
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn saml_replay_store_new(capacity: u64) -> Result<SamlReplayStore, str> {
+    let e = replay_capacity_error(capacity)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(SamlReplayStore {
+        entries: Vec.new<SamlReplayEntry>(),
+        capacity: capacity,
+    })
+}
+
+pub fn saml_pending_store_new(capacity: u64) -> Result<SamlPendingStore, str> {
+    let e = replay_capacity_error(capacity)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(SamlPendingStore {
+        entries: Vec.new<SamlPendingRequest>(),
+        capacity: capacity,
+    })
+}
+
+// Drops entries at or past expiry; returns how many were
+// dropped. Never drops an unexpired entry. A malformed clock
+// (non-positive, or past the 2100 bound every other entry
+// point enforces) drops nothing: pruning on a garbage clock
+// is how a replay window reopens. The same bound on the
+// Result-returning entry points refuses a far-future "now"
+// that would pin a replay entry effectively forever.
+pub fn saml_replay_store_prune(mut store: SamlReplayStore, now: i64) -> u64 {
+    if !now_error(now).is_empty() { return 0 }
+    let kept = Vec.new<SamlReplayEntry>()
+    let dropped: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= store.entries.len() { break }
+        if store.entries[i].expires_at > now {
+            kept.push(store.entries[i].clone())
+        } else {
+            dropped = dropped + 1
+        }
+        i = i + 1
+    }
+    store.entries = kept
+    dropped
+}
+
+pub fn saml_pending_store_prune(mut store: SamlPendingStore, now: i64) -> u64 {
+    if !now_error(now).is_empty() { return 0 }
+    let kept = Vec.new<SamlPendingRequest>()
+    let dropped: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= store.entries.len() { break }
+        if store.entries[i].expires_at > now {
+            kept.push(store.entries[i].clone())
+        } else {
+            dropped = dropped + 1
+        }
+        i = i + 1
+    }
+    store.entries = kept
+    dropped
+}
+
+pub fn saml_replay_store_len(store: SamlReplayStore) -> u64 {
+    store.entries.len()
+}
+
+pub fn saml_pending_store_len(store: SamlPendingStore) -> u64 {
+    store.entries.len()
+}
+
+// Advisory only: the authorization decision is the return of
+// saml_replay_check_and_insert, never a contains check followed
+// by a separate insert (that gap is the race).
+pub fn saml_replay_store_contains(
+    store: SamlReplayStore, key: str, now: i64) -> Result<bool, str> {
+    let e = replay_key_error(key)
+    if !e.is_empty() { return .Err(e) }
+    if !now_error(now).is_empty() {
+        return .Err("saml: clock is malformed")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= store.entries.len() { break }
+        if store.entries[i].key == key
+            && store.entries[i].expires_at > now {
+            return .Ok(true)
+        }
+        i = i + 1
+    }
+    .Ok(false)
+}
+
+// Atomically (within the caller's lock/transaction; see the
+// file header) records a verified assertion. Ok(true) means
+// first presentation, recorded now; Ok(false) means the key
+// was already recorded and unexpired: a replay, and the caller
+// must not create a session. Err means nothing was recorded
+// and the caller must fail closed, not proceed.
+pub fn saml_replay_check_and_insert(
+    mut store: SamlReplayStore, key: str, expires_at: i64,
+    now: i64) -> Result<bool, str> {
+    let e = replay_key_error(key)
+    if !e.is_empty() { return .Err(e) }
+    if !now_error(now).is_empty() {
+        return .Err("saml: clock is malformed")
+    }
+    if expires_at <= now {
+        // Recording an already-expired key would prune it on
+        // the next pass and reopen the window it was meant to
+        // close; an expired assertion must be refused by
+        // verify, not recorded here.
+        return .Err("saml: replay expiry is not in the future")
+    }
+    if expires_at - now > REPLAY_MAX_RETENTION_SECONDS {
+        return .Err("saml: replay retention horizon is too long")
+    }
+    let _pruned = saml_replay_store_prune(mut store, now)
+    let i: u64 = 0
+    loop {
+        if i >= store.entries.len() { break }
+        if store.entries[i].key == key {
+            return .Ok(false)
+        }
+        i = i + 1
+    }
+    if store.entries.len() >= store.capacity {
+        // Full of unexpired entries: refuse rather than evict.
+        return .Err("saml: replay store is full")
+    }
+    store.entries.push(SamlReplayEntry {
+        key: key.clone(),
+        expires_at: expires_at,
+    })
+    .Ok(true)
+}
+
+// Stores a pending request under its browser-session hash. A
+// second live record for the same session is refused rather
+// than overwriting the first: overwriting would let a later
+// flow silently replace the request an in-flight response is
+// bound to. The caller either consumes/expires the first
+// record or starts the new flow under a fresh session.
+pub fn saml_pending_store_put(
+    mut store: SamlPendingStore, pending: SamlPendingRequest,
+    now: i64) -> Result<(), str> {
+    let e = saml_pending_error(pending)
+    if !e.is_empty() { return .Err(e) }
+    if !now_error(now).is_empty() {
+        return .Err("saml: clock is malformed")
+    }
+    if pending.expires_at <= now {
+        return .Err("saml: pending request is already expired")
+    }
+    let _pruned = saml_pending_store_prune(mut store, now)
+    let i: u64 = 0
+    loop {
+        if i >= store.entries.len() { break }
+        if store.entries[i].browser_session_hash
+            == pending.browser_session_hash {
+            return .Err(
+                "saml: pending request already stored for session")
+        }
+        i = i + 1
+    }
+    if store.entries.len() >= store.capacity {
+        return .Err("saml: pending store is full")
+    }
+    store.entries.push(pending.clone())
+    .Ok(())
+}
+
+// Delete-and-return by browser-session hash: the record is
+// removed whether or not it is still live, so it can be
+// presented exactly once. Ok(.None) covers both absent and
+// expired; both must refuse sign-in, and distinguishing them
+// to the browser would only aid probing. Call this before
+// verifying the response, so a failed verify still burns the
+// pending request.
+pub fn saml_pending_store_consume(
+    mut store: SamlPendingStore, browser_session_hash: str,
+    now: i64) -> Result<Option<SamlPendingRequest>, str> {
+    let e = replay_key_error(browser_session_hash)
+    if !e.is_empty() { return .Err(e) }
+    if !now_error(now).is_empty() {
+        return .Err("saml: clock is malformed")
+    }
+    let kept = Vec.new<SamlPendingRequest>()
+    let found: Option<SamlPendingRequest> = .None
+    let matches: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= store.entries.len() { break }
+        if store.entries[i].browser_session_hash
+            == browser_session_hash {
+            matches = matches + 1
+            found = .Some(store.entries[i].clone())
+        } else {
+            kept.push(store.entries[i].clone())
+        }
+        i = i + 1
+    }
+    store.entries = kept
+    if matches > 1 {
+        // Only a hand-built or corrupted store holds two live
+        // records for one session (put refuses the second).
+        // Returning either would pick a flow the caller never
+        // bound; burn both and refuse.
+        return .Err("saml: pending store holds duplicate records")
+    }
+    match found {
+        .Some(pending) => {
+            if pending.expires_at <= now {
+                return .Ok(.None)
+            }
+            .Ok(.Some(pending))
+        },
+        .None => .Ok(.None),
+    }
+}
+
+// File form for the replay store: one line per live entry,
+// "v1 <key> <expires_at>\n", in insertion order. Expired
+// entries are omitted. This is the format the file example
+// persists under its lock; it is a reference format, not a
+// database. Encode enforces the same invariants decode
+// does (capacity in range, live entries within capacity, no
+// duplicate live key, retention within one day): the struct
+// fields are public, so a hand-built store must not be able
+// to write a file its own decoder then refuses -- that
+// refusal at next boot is a self-inflicted lockout, and a
+// caller that "repairs" it by starting empty reopens the
+// replay window.
+pub fn saml_replay_store_encode(
+    store: SamlReplayStore, now: i64) -> Result<str, str> {
+    if !now_error(now).is_empty() {
+        return .Err("saml: clock is malformed")
+    }
+    let ce = replay_capacity_error(store.capacity)
+    if !ce.is_empty() { return .Err(ce) }
+    let out = ""
+    let live: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= store.entries.len() { break }
+        let entry = store.entries[i]
+        if entry.expires_at > now {
+            let e = replay_key_error(entry.key)
+            if !e.is_empty() { return .Err(e) }
+            if entry.expires_at - now
+                > REPLAY_MAX_RETENTION_SECONDS {
+                return .Err(
+                    "saml: replay retention horizon is too long")
+            }
+            let j: u64 = 0
+            loop {
+                if j >= i { break }
+                if store.entries[j].expires_at > now
+                    && store.entries[j].key == entry.key {
+                    return .Err(
+                        "saml: replay store key is duplicated")
+                }
+                j = j + 1
+            }
+            live = live + 1
+            if live > store.capacity {
+                return .Err(
+                    "saml: replay store file exceeds capacity")
+            }
+            out.push("v1 ${entry.key} ${entry.expires_at}\n")
+        }
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+priv fn replay_i64(s: str) -> Result<i64, str> {
+    if s.is_empty() || s.len() > 12 {
+        return .Err("saml: replay store field is malformed")
+    }
+    // Canonical decimal only: "01893456660" is a second
+    // spelling of one expiry, and encode never writes it.
+    if s.len() > 1 && s.byte(0) == 48 {
+        return .Err("saml: replay store field is malformed")
+    }
+    let value: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .Err("saml: replay store field is malformed")
+        }
+        value = value * 10 + (b - 48).to_i64()
+        i = i + 1
+    }
+    .Ok(value)
+}
+
+// Strict inverse of saml_replay_store_encode. Empty text is a
+// fresh store. Anything else must be complete lines: a torn
+// final line (crash mid-write), a duplicate key, an unknown
+// version, or a retention horizon past one day refuses the
+// whole file rather than silently dropping entries, because a
+// dropped entry is a replay window. On Err the caller must
+// fail closed (refuse sign-in, alert) and repair the file
+// out of band; it must not start from an empty store.
+// Expired entries are dropped, as encode would omit them.
+pub fn saml_replay_store_decode(
+    text: str, capacity: u64, now: i64) -> Result<SamlReplayStore, str> {
+    let store_r = saml_replay_store_new(capacity)
+    let store = match store_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if !now_error(now).is_empty() {
+        return .Err("saml: clock is malformed")
+    }
+    if text.is_empty() { return .Ok(store) }
+    if !text.ends_with("\n") {
+        return .Err("saml: replay store file is torn")
+    }
+    // A generous byte bound before splitting: each line is at
+    // most 3 + 64 + 1 + 12 + 1 bytes.
+    if text.len() > (capacity + 1) * 96 {
+        return .Err("saml: replay store file exceeds capacity")
+    }
+    let lines = text.split("\n")
+    let i: u64 = 0
+    loop {
+        if i >= lines.len() { break }
+        let line = lines[i]
+        i = i + 1
+        if line.is_empty() {
+            // Only the empty tail after the final newline.
+            if i != lines.len() {
+                return .Err("saml: replay store line is malformed")
+            }
+            break
+        }
+        let fields = line.split(" ")
+        if fields.len() != 3 || fields[0] != "v1" {
+            return .Err("saml: replay store line is malformed")
+        }
+        let key = fields[1].clone()
+        let e = replay_key_error(key)
+        if !e.is_empty() { return .Err(e) }
+        let expires_r = replay_i64(fields[2].clone())
+        let expires_at = match expires_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        if expires_at > now + REPLAY_MAX_RETENTION_SECONDS {
+            return .Err(
+                "saml: replay retention horizon is too long")
+        }
+        if expires_at <= now {
+            continue
+        }
+        let j: u64 = 0
+        loop {
+            if j >= store.entries.len() { break }
+            if store.entries[j].key == key {
+                return .Err("saml: replay store key is duplicated")
+            }
+            j = j + 1
+        }
+        if store.entries.len() >= capacity {
+            return .Err("saml: replay store file exceeds capacity")
+        }
+        store.entries.push(SamlReplayEntry {
+            key: key,
+            expires_at: expires_at,
+        })
+    }
+    .Ok(store)
+}

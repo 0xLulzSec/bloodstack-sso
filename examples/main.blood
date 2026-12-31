@@ -71,6 +71,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
         start_index: 1,
         items_per_page: 1,
         resources: [group_json],
+        next_cursor: "", previous_cursor: "",
     }
     let list_json = match scim_list_encode(list) {
         .Ok(v) => v,
@@ -94,7 +95,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
         entity_id: "https://idp.example.com/entity",
         sso_url: "https://idp.example.com/sso",
     }
-    let request = match saml_begin_authn_request_random(sp, idp, now, 600, "relay-1", false, false)? {
+    let session_hash = match saml_browser_session_hash("example-browser-session-1") { .Ok(v) => v, .Err(_) => return }
+    let request = match saml_begin_authn_request_random(sp, idp, now, 600, "relay-1", session_hash, false, false)? {
         .Ok(v) => v,
         .Err(m) => {
             std.sys.Stdio.write_out("saml begin failed: ${m}\n")?

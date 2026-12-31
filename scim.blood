@@ -196,6 +196,14 @@ priv fn scim_schemas_error(schemas: Vec<str>, core: str) -> str {
         if has_space_or_control(schemas[i]) {
             return "scim: schema urn contains space or control"
         }
+        let j = i + 1
+        loop {
+            if j >= schemas.len() { break }
+            if ascii_lower(schemas[i]) == ascii_lower(schemas[j]) {
+                return "scim: schemas holds a duplicate urn"
+            }
+            j = j + 1
+        }
         i = i + 1
     }
     if !schemas.is_empty() && !schemas.contains(core) {
@@ -210,20 +218,174 @@ priv fn scim_meta_error(meta: ScimMeta, resource_type: str) -> str {
     if !meta.resource_type.is_empty() && meta.resource_type != resource_type {
         return "scim: meta.resourceType must be ${resource_type}"
     }
-    if !meta.created.is_empty() && iso8601_parse(meta.created) is .Err(_) {
-        return "scim: meta.created is not an ISO 8601 timestamp"
+    let created_at: i64 = 0
+    if !meta.created.is_empty() {
+        match iso8601_parse(meta.created) {
+            .Ok(v) => { created_at = v },
+            .Err(_) => {
+                return "scim: meta.created is not an ISO 8601 timestamp"
+            },
+        }
     }
-    if !meta.last_modified.is_empty() && iso8601_parse(meta.last_modified) is .Err(_) {
-        return "scim: meta.lastModified is not an ISO 8601 timestamp"
+    if !meta.last_modified.is_empty() {
+        match iso8601_parse(meta.last_modified) {
+            .Ok(v) => {
+                // A resource modified before it was created is
+                // a metadata lie a sync client ordering by
+                // lastModified would act on; compare instants,
+                // not spellings (offsets included).
+                if !meta.created.is_empty() && v < created_at {
+                    return "scim: meta.lastModified predates meta.created"
+                }
+            },
+            .Err(_) => {
+                return "scim: meta.lastModified is not an ISO 8601 timestamp"
+            },
+        }
     }
     e = scim_text_error(meta.location, "meta.location", 2048, false)
     if !e.is_empty() { return e }
     e = safe_ref_url_error(meta.location, "meta.location")
     if !e.is_empty() { return e }
-    scim_text_error(meta.version, "meta.version", 256, false)
+    scim_etag_error(meta.version)
 }
 
-priv fn scim_multi_error(values: Vec<ScimMultiValue>, field: str, email: bool) -> str {
+// meta.version is an HTTP entity-tag (RFC 7643 section 3.1,
+// RFC 9110 section 8.8.3): a quoted opaque tag, optionally
+// weak. Anything else -- a bare token, "*", an etag list, a
+// value carrying CR/LF or a space -- is refused, so the value
+// can be emitted as an ETag header and compared for If-Match
+// without list, wildcard, or header-injection ambiguity.
+priv fn scim_etag_error(version: str) -> str {
+    if version.is_empty() { return "" }
+    if version.len() > 256 { return "scim: meta.version is too long" }
+    let rest = version.clone()
+    if rest.starts_with("W/") {
+        rest = rest[2..rest.len()].clone()
+    }
+    if rest.len() < 3 || !rest.starts_with("\"")
+        || !rest.ends_with("\"") {
+        return "scim: meta.version is not an entity-tag"
+    }
+    let i: u64 = 1
+    loop {
+        if i + 1 >= rest.len() { break }
+        let b = rest.byte(i)
+        // etagc = %x21 / %x23-7E / obs-text; no DQUOTE, space,
+        // or control inside the opaque tag.
+        if !(b == 33 || (b >= 35 && b <= 126) || b >= 128) {
+            return "scim: meta.version is not an entity-tag"
+        }
+        i = i + 1
+    }
+    ""
+}
+
+// ---------- conditional requests (RFC 9110 section 13) ----------
+//
+// There was no compare API, so every caller hand-rolled the
+// If-Match check SCIM section 3.14 versioning depends on --
+// and the hand-rolled versions are where weak tags, wildcards
+// in lists, and case-folded opaque tags slip through and a
+// stale writer overwrites a fresher resource.
+
+priv fn scim_etag_is_weak(etag: str) -> bool {
+    etag.starts_with("W/")
+}
+
+priv fn scim_etag_opaque(etag: str) -> str {
+    if scim_etag_is_weak(etag) {
+        return etag[2..etag.len()].clone()
+    }
+    etag.clone()
+}
+
+priv fn scim_trim_ows(s: str) -> str {
+    let start: u64 = 0
+    loop {
+        if start >= s.len() { break }
+        let b = s.byte(start)
+        if b == 32 || b == 9 { start = start + 1 } else { break }
+    }
+    let end = s.len()
+    loop {
+        if end <= start { break }
+        let b = s.byte(end - 1)
+        if b == 32 || b == 9 { end = end - 1 } else { break }
+    }
+    s[start..end].clone()
+}
+
+// Shared list parser for If-Match / If-None-Match. Returns
+// "match", "no-match", or "malformed". Any malformed list
+// element poisons the whole header: a recipient that skips a
+// bad element and honours a later good one disagrees with a
+// recipient that refuses, which is exactly the differential a
+// stale-write check must not have. "*" is legal only alone.
+priv fn scim_conditional_compare(header: str, current_version: str, strong: bool) -> str {
+    if header.is_empty() || header.len() > 4096 {
+        return "malformed"
+    }
+    // No current version: nothing matches, not even "*". The
+    // caller decides existence; an unversioned resource must
+    // not pass a precondition it cannot prove.
+    if current_version.is_empty()
+        || !scim_etag_error(current_version).is_empty() {
+        return "no-match"
+    }
+    let trimmed = scim_trim_ows(header)
+    if trimmed == "*" { return "match" }
+    let parts = trimmed.split(",")
+    if parts.len() > 64 { return "malformed" }
+    let matched = false
+    let i: u64 = 0
+    loop {
+        if i >= parts.len() { break }
+        let item = scim_trim_ows(parts[i])
+        if item.is_empty() || item == "*"
+            || !scim_etag_error(item).is_empty() {
+            return "malformed"
+        }
+        if strong {
+            // Strong comparison: both tags strong and the
+            // opaque tags byte-identical. A weak tag on either
+            // side never matches If-Match.
+            if !scim_etag_is_weak(item)
+                && !scim_etag_is_weak(current_version)
+                && ct_eq_str(item, current_version) {
+                matched = true
+            }
+        } else {
+            // Weak comparison: opaque tags identical, weakness
+            // ignored on both sides.
+            if ct_eq_str(scim_etag_opaque(item),
+                    scim_etag_opaque(current_version)) {
+                matched = true
+            }
+        }
+        i = i + 1
+    }
+    if matched { "match" } else { "no-match" }
+}
+
+// If-Match precondition (RFC 9110 section 13.1.1) against a
+// resource's meta.version, with strong comparison. True only
+// for "*" with a versioned current resource, or a list holding
+// the current strong tag byte-for-byte. Weak tags, malformed
+// lists, CR/LF, bare tokens, and case variants never match.
+// Answer 412 when this is false for a present If-Match header.
+pub fn scim_if_match_matches(if_match: str, current_version: str) -> bool {
+    scim_conditional_compare(if_match, current_version, true) == "match"
+}
+
+// If-None-Match (RFC 9110 section 13.1.2), weak comparison:
+// W/"x" matches "x". Kept separate from If-Match so the weak
+// rule can never be reused for the strong precondition.
+pub fn scim_if_none_match_matches(if_none_match: str, current_version: str) -> bool {
+    scim_conditional_compare(if_none_match, current_version, false) == "match"
+}
+
+priv fn scim_multi_error(values: Vec<ScimMultiValue>, field: str, email: bool, unique_mode: u64) -> str {
     if values.len() > 64 { return "scim: ${field} holds too many values" }
     let primaries: u64 = 0
     let i: u64 = 0
@@ -236,9 +398,37 @@ priv fn scim_multi_error(values: Vec<ScimMultiValue>, field: str, email: bool) -
             return "scim: ${field}.value contains space or control"
         }
         if email {
+            // Exactly one @ with sane edges: victim@corp@evil
+            // parses as different mailboxes in different stacks.
             let at = (try v.value.find("@")).ok()
             if at is .None || (at ?? 0) == 0 || (at ?? 0) + 1 >= v.value.len() {
                 return "scim: ${field}.value is not an email address"
+            }
+            let ai = at ?? 0
+            let local = v.value[0..ai]
+            let domain = v.value[ai + 1..v.value.len()]
+            if domain.contains("@") || local.starts_with(".")
+                || local.ends_with(".") || local.contains("..")
+                || domain.starts_with(".") || domain.ends_with(".")
+                || domain.starts_with("-") || domain.ends_with("-")
+                || domain.contains("..") {
+                return "scim: ${field}.value is not an email address"
+            }
+        }
+        if unique_mode > 0 {
+            let j = i + 1
+            loop {
+                if j >= values.len() { break }
+                // mode 1: value alone (groups); mode 2: value
+                // and type (the same mailbox as work and home
+                // is legitimate, the same pair twice is not).
+                if case_fold(v.value) == case_fold(values[j].value)
+                    && (unique_mode == 1
+                        || ascii_lower(v.kind)
+                            == ascii_lower(values[j].kind)) {
+                    return "scim: ${field} holds a duplicate value"
+                }
+                j = j + 1
             }
         }
         e = scim_text_error(v.display, "${field}.display", 512, false)
@@ -265,13 +455,25 @@ priv fn scim_user_error(user: ScimUser) -> str {
     if !e.is_empty() { return e }
     e = scim_text_error(user.user_name, "userName", 256, true)
     if !e.is_empty() { return e }
-    if has_space_or_control(user.user_name) {
+    if has_space_or_control(user.user_name)
+        || has_unicode_space_or_zw(user.user_name) {
         return "scim: userName contains space or control"
     }
     e = scim_text_error(user.id, "id", 256, false)
     if !e.is_empty() { return e }
     e = scim_text_error(user.external_id, "externalId", 256, false)
     if !e.is_empty() { return e }
+    // Identity keys feed tenant-scoped uniqueness keys; a
+    // control (newline) or edge space makes two spellings of
+    // one identity, or one spelling parse as two downstream.
+    if has_control(user.id) || has_control(user.external_id)
+        || has_unicode_space_or_zw(user.id)
+        || has_unicode_space_or_zw(user.external_id)
+        || user.id.starts_with(" ") || user.id.ends_with(" ")
+        || user.external_id.starts_with(" ")
+        || user.external_id.ends_with(" ") {
+        return "scim: id/externalId contains control or edge space"
+    }
     e = scim_text_error(user.display_name, "displayName", 512, false)
     if !e.is_empty() { return e }
     e = scim_text_error(user.nick_name, "nickName", 256, false)
@@ -305,11 +507,11 @@ priv fn scim_user_error(user: ScimUser) -> str {
     if !e.is_empty() { return e }
     e = scim_text_error(user.name.honorific_suffix, "name.honorificSuffix", 64, false)
     if !e.is_empty() { return e }
-    e = scim_multi_error(user.emails, "emails", true)
+    e = scim_multi_error(user.emails, "emails", true, 2)
     if !e.is_empty() { return e }
-    e = scim_multi_error(user.phone_numbers, "phoneNumbers", false)
+    e = scim_multi_error(user.phone_numbers, "phoneNumbers", false, 0)
     if !e.is_empty() { return e }
-    e = scim_multi_error(user.groups, "groups", false)
+    e = scim_multi_error(user.groups, "groups", false, 1)
     if !e.is_empty() { return e }
     if user.addresses.len() > 64 { return "scim: addresses holds too many values" }
     let primaries: u64 = 0
@@ -347,10 +549,26 @@ priv fn scim_group_error(group: ScimGroup) -> str {
     if !e.is_empty() { return e }
     e = scim_text_error(group.display_name, "displayName", 512, true)
     if !e.is_empty() { return e }
+    // displayName is the tenant-key fallback identity: edge
+    // whitespace or a newline makes two spellings of one group.
+    if has_control(group.display_name)
+        || group.display_name.starts_with(" ")
+        || group.display_name.ends_with(" ")
+        || has_unicode_space_edge(group.display_name) {
+        return "scim: displayName contains control or edge space"
+    }
     e = scim_text_error(group.id, "id", 256, false)
     if !e.is_empty() { return e }
     e = scim_text_error(group.external_id, "externalId", 256, false)
     if !e.is_empty() { return e }
+    if has_control(group.id) || has_control(group.external_id)
+        || has_unicode_space_or_zw(group.id)
+        || has_unicode_space_or_zw(group.external_id)
+        || group.id.starts_with(" ") || group.id.ends_with(" ")
+        || group.external_id.starts_with(" ")
+        || group.external_id.ends_with(" ") {
+        return "scim: id/externalId contains control or edge space"
+    }
     if group.members.len() > 1024 { return "scim: members holds too many values" }
     let i: u64 = 0
     loop {
@@ -358,6 +576,9 @@ priv fn scim_group_error(group: ScimGroup) -> str {
         let m = group.members[i]
         e = scim_text_error(m.value, "members.value", 256, true)
         if !e.is_empty() { return e }
+        if has_space_or_control(m.value) {
+            return "scim: members.value contains space or control"
+        }
         e = scim_text_error(m.ref_url, "members.$$ref", 2048, false)
         if !e.is_empty() { return e }
         e = safe_ref_url_error(m.ref_url, "members.$$ref")
@@ -368,6 +589,19 @@ priv fn scim_group_error(group: ScimGroup) -> str {
         if !e.is_empty() { return e }
         if !m.kind.is_empty() && m.kind != "User" && m.kind != "Group" {
             return "scim: members.type must be User or Group"
+        }
+        if !group.id.is_empty()
+            && case_fold(m.value) == case_fold(group.id) {
+            return "scim: group must not be a member of itself"
+        }
+        let j = i + 1
+        loop {
+            if j >= group.members.len() { break }
+            if case_fold(m.value)
+                == case_fold(group.members[j].value) {
+                return "scim: members holds a duplicate value"
+            }
+            j = j + 1
         }
         i = i + 1
     }
@@ -951,7 +1185,7 @@ pub fn scim_user_tenant_key(tenant_id: str, user: ScimUser) -> Result<str, str> 
         user.user_name.clone()
     }
     if identity.is_empty() { return .Err("scim: user identity is empty") }
-    .Ok("${tenant_id}\n${ascii_lower(identity)}")
+    .Ok("${tenant_id}\n${case_fold(identity)}")
 }
 
 pub fn scim_group_tenant_key(tenant_id: str, group: ScimGroup) -> Result<str, str> {
@@ -966,7 +1200,7 @@ pub fn scim_group_tenant_key(tenant_id: str, group: ScimGroup) -> Result<str, st
         group.display_name.clone()
     }
     if identity.is_empty() { return .Err("scim: group identity is empty") }
-    .Ok("${tenant_id}\n${ascii_lower(identity)}")
+    .Ok("${tenant_id}\n${case_fold(identity)}")
 }
 
 // ---------- ListResponse (RFC 7644 section 3.4.2) ----------
@@ -979,6 +1213,32 @@ pub struct ScimListResponse {
     pub start_index: i64
     pub items_per_page: i64
     pub resources: Vec<str>
+    // Cursor pagination (draft-ietf-scim-cursor-pagination):
+    // opaque nextCursor / previousCursor, "" when absent.
+    pub next_cursor: str
+    pub previous_cursor: str
+}
+
+// A cursor token as carried in a ListResponse is opaque to
+// the client, but not free-form: whitespace, controls, quotes,
+// or a URL shape in it are header/redirect smuggling shapes
+// for the next request that echoes it back.
+priv fn scim_cursor_token_error(token: str, field: str) -> str {
+    if token.is_empty() { return "" }
+    if token.len() > 1024 {
+        return "scim: ${field} is too long"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= token.len() { break }
+        let b = token.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 126
+        if !ok { return "scim: ${field} contains a refused character" }
+        i = i + 1
+    }
+    ""
 }
 
 priv fn scim_list_error(list: ScimListResponse) -> str {
@@ -986,6 +1246,9 @@ priv fn scim_list_error(list: ScimListResponse) -> str {
         return "scim: totalResults is out of range"
     }
     if list.start_index < 1 { return "scim: startIndex must be at least 1" }
+    if list.start_index > 100000001 {
+        return "scim: startIndex is out of range"
+    }
     if list.items_per_page < 0 || list.items_per_page > 10000 {
         return "scim: itemsPerPage is out of range"
     }
@@ -999,10 +1262,36 @@ priv fn scim_list_error(list: ScimListResponse) -> str {
     if list.total_results < list.resources.len().to_i64() {
         return "scim: totalResults is smaller than the page"
     }
+    if list.items_per_page == 0 && !list.resources.is_empty() {
+        return "scim: itemsPerPage is zero but the page carries resources"
+    }
+    // The page must lie inside the total it claims: resources
+    // at positions past totalResults are a cursor-integrity
+    // lie a paging client would loop or skip on. An empty page
+    // just past the end stays legal.
+    if !list.resources.is_empty()
+        && list.start_index + list.resources.len().to_i64() - 1
+            > list.total_results {
+        return "scim: page runs past totalResults"
+    }
+    let ce = scim_cursor_token_error(list.next_cursor, "nextCursor")
+    if !ce.is_empty() { return ce }
+    ce = scim_cursor_token_error(list.previous_cursor, "previousCursor")
+    if !ce.is_empty() { return ce }
+    if !list.next_cursor.is_empty()
+        && list.next_cursor == list.previous_cursor {
+        return "scim: nextCursor and previousCursor are identical"
+    }
     let i: u64 = 0
     loop {
         if i >= list.resources.len() { break }
         let e = json_object_error(list.resources[i], 262144)
+        if !e.is_empty() { return "scim: resource entry: ${e}" }
+        // Resources travel verbatim: nested duplicate keys and a
+        // password at any depth must not ride along to a client.
+        e = json_duplicate_key_error(list.resources[i])
+        if !e.is_empty() { return "scim: resource entry: ${e}" }
+        e = json_refused_key_error(list.resources[i], ["password"])
         if !e.is_empty() { return "scim: resource entry: ${e}" }
         i = i + 1
     }
@@ -1017,6 +1306,12 @@ pub fn scim_list_encode(list: ScimListResponse) -> Result<str, str> {
     parts.push("\"totalResults\":${list.total_results}")
     parts.push("\"startIndex\":${list.start_index}")
     parts.push("\"itemsPerPage\":${list.items_per_page}")
+    if !list.next_cursor.is_empty() {
+        parts.push("\"nextCursor\":${json_str(list.next_cursor)}")
+    }
+    if !list.previous_cursor.is_empty() {
+        parts.push("\"previousCursor\":${json_str(list.previous_cursor)}")
+    }
     if !list.resources.is_empty() {
         parts.push("\"Resources\":[${std.text.join(list.resources, ",")}]")
     }
@@ -1027,6 +1322,10 @@ pub fn scim_list_decode(json: str) -> Result<ScimListResponse, str> {
     let e = json_object_error(json, 1048576)
     if !e.is_empty() { return .Err("scim: ${e}") }
     let keys = json_keys(json)
+    let uk = scim_unknown_key_error(keys,
+        ["schemas", "totalResults", "startIndex", "itemsPerPage",
+         "Resources", "nextCursor", "previousCursor"], "ListResponse")
+    if !uk.is_empty() { return .Err(uk) }
     let schemas_r = scim_decode_schemas(json, keys, SCIM_LIST_SCHEMA)
     match schemas_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
     let total_r = json_i64_field(json, keys, "totalResults", true)
@@ -1044,15 +1343,205 @@ pub fn scim_list_decode(json: str) -> Result<ScimListResponse, str> {
         .Err(m) => return .Err(m),
     }
     let resources = resources_found ?? Vec.new<str>()
+    let next_r = opt_str(json, keys, "nextCursor")
+    let next_cursor = match next_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let prev_r = opt_str(json, keys, "previousCursor")
+    let previous_cursor = match prev_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
     let list = ScimListResponse {
         total_results: total_found ?? 0,
         start_index: start_found ?? 1,
         items_per_page: per_page_found ?? resources.len().to_i64(),
         resources: resources,
+        next_cursor: next_cursor,
+        previous_cursor: previous_cursor,
     }
     e = scim_list_error(list)
     if !e.is_empty() { return .Err(e) }
     .Ok(list)
+}
+
+// ---------- cursor pagination tokens ----------
+//
+// Offset pagination was the only API, and a ListResponse
+// carrying nextCursor was refused as an unknown key, so a
+// caller wanting cursor pagination hand-rolled an unsigned
+// offset token: a client could edit the position, replay a
+// cursor from another tenant or another filter, or page
+// forever with a cursor minted last year. These tokens are
+// MAC-bound (keyed BLAKE3) to tenant, resource type, and a
+// caller-supplied scope string naming the filter/sort the
+// cursor belongs to, and expire within 24 hours. The scope
+// itself is only carried as a digest, so a filter naming a
+// victim does not leak through the token. Position is the
+// 1-based startIndex of the next page.
+
+pub struct ScimCursor {
+    pub tenant_id: str
+    pub resource_type: str
+    pub position: i64
+    pub expires_at: i64
+}
+
+priv fn scim_cursor_scope_digest(scope: str) -> str {
+    let digest = std.hash.blake3(bytes_of(scope))
+    let bytes = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= digest.len() { break }
+        bytes.push(digest[i])
+        i = i + 1
+    }
+    b64url_encode(bytes)
+}
+
+priv fn scim_cursor_mac(key_material: Vec<u8>, payload: str) -> str {
+    let key = std.hash.blake3_derive_key(
+        "bloodstack-sso/scim-cursor/v1", key_material)
+    let mac = std.hash.blake3_keyed(key, bytes_of(payload))
+    let bytes = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= mac.len() { break }
+        bytes.push(mac[i])
+        i = i + 1
+    }
+    b64url_encode(bytes)
+}
+
+priv fn scim_cursor_input_error(key_material: Vec<u8>, tenant_id: str, resource_type: str, scope: str) -> str {
+    if key_material.len() < 32 || key_material.len() > 1024 {
+        return "scim cursor: key material must be 32 to 1024 bytes"
+    }
+    let te = tenant_id_error(tenant_id)
+    if !te.is_empty() { return "scim cursor: ${te}" }
+    if resource_type != "User" && resource_type != "Group" {
+        return "scim cursor: resource type must be User or Group"
+    }
+    if scope.is_empty() || scope.len() > 4096 || has_control(scope) {
+        return "scim cursor: scope must name the filter/sort (1 to 4096 bytes, no controls)"
+    }
+    ""
+}
+
+// Mint a cursor token. key_material is a server secret of at
+// least 32 bytes; scope names the exact query (canonical
+// filter + sortBy + sortOrder, or "all" for an unfiltered
+// list) so a cursor cannot be replayed against another query.
+pub fn scim_cursor_encode(key_material: Vec<u8>, cursor: ScimCursor, scope: str) -> Result<str, str> {
+    let e = scim_cursor_input_error(
+        key_material, cursor.tenant_id, cursor.resource_type, scope)
+    if !e.is_empty() { return .Err(e) }
+    if cursor.position < 1 || cursor.position > 100000001 {
+        return .Err("scim cursor: position is out of range")
+    }
+    if cursor.expires_at <= 0 {
+        return .Err("scim cursor: expiry is out of range")
+    }
+    let payload = "${cursor.tenant_id}\n${cursor.resource_type}\n${cursor.position}\n${cursor.expires_at}\n${scim_cursor_scope_digest(scope)}"
+    .Ok("v1.${b64url_encode(bytes_of(payload))}.${scim_cursor_mac(key_material, payload)}")
+}
+
+priv fn b64url_decode_strict(s: str) -> Result<Vec<u8>, str> {
+    if s.is_empty() || s.len() > 1024 || s.len() % 4 == 1 {
+        return .Err("scim cursor: token encoding is malformed")
+    }
+    let out = Vec.new<u8>()
+    let acc: u64 = 0
+    let acc_bits: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let v: u64 = 0
+        if b >= 65 && b <= 90 { v = (b - 65).to_u64() }
+        else if b >= 97 && b <= 122 { v = (b - 71).to_u64() }
+        else if b >= 48 && b <= 57 { v = (b + 4).to_u64() }
+        else if b == 45 { v = 62 }
+        else if b == 95 { v = 63 }
+        else { return .Err("scim cursor: token encoding is malformed") }
+        acc = (acc << 6) | v
+        acc_bits = acc_bits + 6
+        if acc_bits >= 8 {
+            acc_bits = acc_bits - 8
+            out.push(((acc >> acc_bits) & 255).to_u8())
+        }
+        i = i + 1
+    }
+    // Canonical form only: re-encoding must reproduce the
+    // input, so non-zero trailing bits are a second spelling
+    // of the same cursor and are refused.
+    if b64url_encode(out) != s {
+        return .Err("scim cursor: token encoding is not canonical")
+    }
+    .Ok(out)
+}
+
+// Verify a cursor token against the tenant, resource type,
+// and scope of the request presenting it. Any tampering,
+// cross-tenant or cross-query replay, expiry, or a lifetime
+// over 24 hours is refused; there is no unsigned fallback.
+pub fn scim_cursor_decode(key_material: Vec<u8>, token: str, tenant_id: str, resource_type: str, scope: str, now: i64) -> Result<ScimCursor, str> {
+    let e = scim_cursor_input_error(
+        key_material, tenant_id, resource_type, scope)
+    if !e.is_empty() { return .Err(e) }
+    if !now_error(now).is_empty() {
+        return .Err("scim cursor: clock is out of range")
+    }
+    if token.len() > 1024 || has_space_or_control(token) {
+        return .Err("scim cursor: token is malformed")
+    }
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[0] != "v1" {
+        return .Err("scim cursor: token is malformed")
+    }
+    let payload_r = b64url_decode_strict(parts[1])
+    let payload_bytes = match payload_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let payload_r2 = str_of_bytes(payload_bytes)
+    let payload = match payload_r2 {
+        .Ok(v) => v,
+        .Err(_) => return .Err("scim cursor: token payload is malformed"),
+    }
+    // MAC first, constant-time, before any field is trusted.
+    if !ct_eq_str(parts[2], scim_cursor_mac(key_material, payload)) {
+        return .Err("scim cursor: token authentication failed")
+    }
+    let fields = payload.split("\n")
+    if fields.len() != 5 {
+        return .Err("scim cursor: token payload is malformed")
+    }
+    if fields[0] != tenant_id || fields[1] != resource_type {
+        return .Err("scim cursor: token belongs to another tenant or resource")
+    }
+    if !ct_eq_str(fields[4], scim_cursor_scope_digest(scope)) {
+        return .Err("scim cursor: token belongs to another query")
+    }
+    let position = std.num.parse_i64(fields[2]) ?? -1
+    if position < 1 || position > 100000001
+        || "${position}" != fields[2] {
+        return .Err("scim cursor: position is out of range")
+    }
+    let expires_at = std.num.parse_i64(fields[3]) ?? -1
+    if "${expires_at}" != fields[3] || expires_at <= now {
+        return .Err("scim cursor: token has expired")
+    }
+    if expires_at > now + 86400 {
+        return .Err("scim cursor: token lifetime exceeds 24 hours")
+    }
+    .Ok(ScimCursor {
+        tenant_id: fields[0].clone(),
+        resource_type: fields[1].clone(),
+        position: position,
+        expires_at: expires_at,
+    })
 }
 
 // ---------- Error (RFC 7644 section 3.12) ----------
@@ -1093,6 +1582,9 @@ pub fn scim_error_decode(json: str) -> Result<ScimError, str> {
     let e = json_object_error(json, 65536)
     if !e.is_empty() { return .Err("scim: ${e}") }
     let keys = json_keys(json)
+    let uk = scim_unknown_key_error(keys,
+        ["schemas", "scimType", "detail", "status"], "Error")
+    if !uk.is_empty() { return .Err(uk) }
     let schemas_r = scim_decode_schemas(json, keys, SCIM_ERROR_SCHEMA)
     match schemas_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
     let status_r = req_str(json, keys, "status")
@@ -1134,6 +1626,84 @@ priv fn scim_patch_root_refused(root: str) -> bool {
 // bracket must hold a valid filter, and readOnly roots (id,
 // meta, groups, schemas) plus password are refused. Password
 // changes belong in a dedicated credential flow, not PatchOp.
+// A refused name is refused as a sub-attribute too:
+// name.groups, emails[...].password, members[...].id must not
+// reach a readOnly/credential attribute through a complex root.
+priv fn scim_patch_sub_refused(sub: str) -> bool {
+    // Every segment, not just the first: value.password and
+    // name.groups reach the refused attribute one hop deeper.
+    let segments = filter_attr_local_key(sub).split(".")
+    let i: u64 = 0
+    loop {
+        if i >= segments.len() { break }
+        if scim_patch_root_refused(segments[i]) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// JSON kind of a patch value, by first significant byte; the
+// value has already been validated as JSON by the caller.
+priv fn scim_json_value_kind(value_json: str) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= value_json.len() { break }
+        let b = value_json.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 { i = i + 1 }
+        else { break }
+    }
+    if i >= value_json.len() { return "" }
+    let b = value_json.byte(i)
+    if b == 123 { return "object" }
+    if b == 91 { return "array" }
+    if b == 34 { return "string" }
+    if b == 116 || b == 102 { return "boolean" }
+    if b == 110 { return "null" }
+    "number"
+}
+
+// Type confusion on a known attribute (active: "false",
+// userName: 42, emails: "a@b") is refused here instead of
+// landing in a downstream applier that coerces differently.
+// Extension roots keep any JSON kind.
+priv fn scim_patch_value_kind_error(key: str, value_json: str) -> str {
+    let attr_key = filter_attr_local_key(key)
+    let segments = attr_key.split(".")
+    let root = segments[0]
+    let kind = scim_json_value_kind(value_json)
+    if segments.len() > 1 {
+        let sub = segments[segments.len() - 1]
+        if sub == "primary" {
+            if kind != "boolean" {
+                return "scim: patch value for ${key} must be a boolean"
+            }
+            return ""
+        }
+        if kind != "string" {
+            return "scim: patch value for ${key} must be a string"
+        }
+        return ""
+    }
+    let string_roots: Vec<str> = ["username", "externalid", "displayname",
+        "nickname", "profileurl", "title", "usertype",
+        "preferredlanguage", "locale", "timezone"]
+    if string_roots.contains(root) && kind != "string" {
+        return "scim: patch value for ${key} must be a string"
+    }
+    if root == "active" && kind != "boolean" {
+        return "scim: patch value for ${key} must be a boolean"
+    }
+    if root == "name" && kind != "object" {
+        return "scim: patch value for ${key} must be an object"
+    }
+    let multi_roots: Vec<str> = ["emails", "phonenumbers", "addresses",
+        "members"]
+    if multi_roots.contains(root) && kind != "array" && kind != "object" {
+        return "scim: patch value for ${key} must be an array or object"
+    }
+    ""
+}
+
 priv fn scim_patch_path_error(path: str) -> str {
     if path.is_empty() { return "" }
     let attr_part = path.clone()
@@ -1145,29 +1715,60 @@ priv fn scim_patch_path_error(path: str) -> str {
             return "scim: patch path value filter is malformed"
         }
         let ci = close ?? 0
-        let inner = path[bi + 1..ci]
-        if scim_filter_parse(inner) is .Err(_) {
+        let inner = path[bi + 1..ci].clone()
+        let inner_r = scim_filter_parse(inner)
+        if inner_r is .Err(_) {
             return "scim: patch path value filter is malformed"
+        }
+        let inner_filter = match inner_r {
+            .Ok(v) => v,
+            .Err(_) => ScimFilter {
+                nodes: Vec.new<ScimFilterNode>(), root: 0 },
+        }
+        let ni: u64 = 0
+        loop {
+            if ni >= inner_filter.nodes.len() { break }
+            let node_path = inner_filter.nodes[ni].attr_path
+            if !node_path.is_empty()
+                && scim_patch_sub_refused(node_path) {
+                return "scim: patch path value filter addresses a refused attribute"
+            }
+            let node_sub = inner_filter.nodes[ni].sub_attr
+            if !node_sub.is_empty()
+                && scim_patch_sub_refused(node_sub) {
+                return "scim: patch path value filter addresses a refused attribute"
+            }
+            ni = ni + 1
         }
         let tail = path[ci + 1..path.len()]
         if !tail.is_empty() && !tail.starts_with(".") {
             return "scim: patch path is malformed"
         }
         if tail.len() > 1 {
-            let sub_e = filter_attr_path_error(tail[1..tail.len()])
+            let sub = tail[1..tail.len()].clone()
+            let sub_e = filter_attr_path_error(sub)
             if !sub_e.is_empty() { return "scim: patch path is malformed" }
+            if scim_patch_sub_refused(sub) {
+                return "scim: patch path sub-attribute is readOnly or refused"
+            }
         }
     } else if path.contains("]") {
         return "scim: patch path is malformed"
     }
     let attr_e = filter_attr_path_error(attr_part)
     if !attr_e.is_empty() { return "scim: patch path is malformed" }
-    let key = filter_attr_key(attr_part)
+    let key = filter_attr_local_key(attr_part)
     let root = key.clone()
     let dot = (try key.find(".")).ok()
     if dot is .Some(di) { root = key[0..di].clone() }
     if scim_patch_root_refused(root) {
         return "scim: patch path ${root} is readOnly or refused"
+    }
+    if dot is .Some(di) {
+        let sub = key[di + 1..key.len()].clone()
+        if scim_patch_sub_refused(sub) {
+            return "scim: patch path sub-attribute is readOnly or refused"
+        }
     }
     ""
 }
@@ -1186,13 +1787,67 @@ priv fn scim_patch_value_object_error(value_json: str) -> str {
     let i: u64 = 0
     loop {
         if i >= keys.len() { break }
-        let key = filter_attr_key(keys[i])
-        let root = key.clone()
-        let dot = (try key.find(".")).ok()
-        if dot is .Some(di) { root = key[0..di].clone() }
-        if scim_patch_root_refused(root) {
-            return "scim: patch value attribute ${root} is readOnly or refused"
+        // The key itself must satisfy the attribute-path grammar:
+        // a foreign-URN key (urn:evil:User:groups), a dotted key
+        // (name.groups), or a padded spelling ("groups ") must
+        // not address a refused attribute through an applier
+        // that strips, splits, or trims differently.
+        let key_e = filter_attr_path_error(keys[i])
+        if !key_e.is_empty() {
+            // An extension-schema URN key is legitimate SCIM
+            // only when its final segment names no core or
+            // refused attribute: urn:evil:User:active must not
+            // reach active through a URN-stripping applier,
+            // while ...:enterprise:2.0:User:employeeNumber may.
+            let parts = keys[i].split(":")
+            let last = ascii_lower(parts[parts.len() - 1])
+            // The final segment is judged canonically, not as
+            // written: "urn:evil:User:groups\n", "...:groups;",
+            // and a format-char spelling of active all name a
+            // core attribute to a trimming/tokenizing applier,
+            // while the plain segment check read them as
+            // extension attributes. Control or format
+            // characters anywhere in the key refuse it outright.
+            let alias_segments = json_key_alias_segments(keys[i])
+            let alias_core = false
+            let ai: u64 = 0
+            loop {
+                if ai >= alias_segments.len() { break }
+                if scim_core_attr_root(alias_segments[ai]) {
+                    alias_core = true
+                }
+                ai = ai + 1
+            }
+            // A key under a core schema URN (any case) that
+            // failed the grammar names an attribute outside
+            // that schema; it is never an extension attribute.
+            let lower_key = ascii_lower(keys[i])
+            let core_qualified =
+                lower_key.starts_with("${ascii_lower(SCIM_USER_SCHEMA)}:")
+                || lower_key.starts_with(
+                    "${ascii_lower(SCIM_GROUP_SCHEMA)}:")
+            if core_qualified || parts.len() < 3
+                || scim_core_attr_root(last) || alias_core
+                || has_control(keys[i])
+                || has_identity_format_char(keys[i])
+                || keys[i].contains(" ") || keys[i].contains("/")
+                || last.contains(".") || last.is_empty() {
+                return "scim: patch value attribute ${keys[i]} is malformed"
+            }
+            i = i + 1
+            continue
         }
+        if scim_patch_sub_refused(keys[i]) {
+            return "scim: patch value attribute ${keys[i]} is readOnly or refused"
+        }
+        let value_r = json_field_raw(value_json, keys, keys[i])
+        let value_found = match value_r {
+            .Ok(v) => v,
+            .Err(m) => return m,
+        }
+        let kind_e = scim_patch_value_kind_error(
+            keys[i], value_found ?? "")
+        if !kind_e.is_empty() { return kind_e }
         i = i + 1
     }
     ""
@@ -1234,6 +1889,45 @@ priv fn scim_patch_error(patch: ScimPatch) -> str {
             if !dup_e.is_empty() {
                 return "scim: patch value: ${dup_e}"
             }
+            // Refused keys at any depth of the verbatim value,
+            // under alias spellings too (URN-qualified, dotted,
+            // padded, foreign-URN): name: {password: ...},
+            // emails: [{urn:...:User:id: ...}]. A core-attribute
+            // alias key nested below the addressed attribute
+            // (name: {urn:...:User:active: ...}) is refused as
+            // well; pathless values keep their top-level core
+            // keys and refuse alias keys below them.
+            let refused_e = json_patch_value_key_error(
+                operation.value_json, operation.path.is_empty())
+            if !refused_e.is_empty() {
+                return "scim: patch value: ${refused_e}"
+            }
+            if !operation.path.is_empty() {
+                // Value kind against the addressed attribute.
+                // A value path with no tail addresses one complex
+                // element, so an object or array is required.
+                let bracket = (try operation.path.find("[")).ok()
+                if bracket is .Some(bi) {
+                    let close = (try operation.path.find("]")).ok()
+                    let ci = close ?? 0
+                    let tail = operation.path[ci + 1..operation.path.len()]
+                    if tail.len() > 1 {
+                        let kind_e = scim_patch_value_kind_error(
+                            "${operation.path[0..bi]}${tail}",
+                            operation.value_json)
+                        if !kind_e.is_empty() { return kind_e }
+                    } else {
+                        let kind = scim_json_value_kind(operation.value_json)
+                        if kind != "object" && kind != "array" {
+                            return "scim: patch value for a value path must be an object or array"
+                        }
+                    }
+                } else {
+                    let kind_e = scim_patch_value_kind_error(
+                        operation.path, operation.value_json)
+                    if !kind_e.is_empty() { return kind_e }
+                }
+            }
             if operation.path.is_empty() {
                 let value_e = scim_patch_value_object_error(operation.value_json)
                 if !value_e.is_empty() { return value_e }
@@ -1268,6 +1962,9 @@ pub fn scim_patch_decode(json: str) -> Result<ScimPatch, str> {
     let e = json_object_error(json, 1048576)
     if !e.is_empty() { return .Err("scim: ${e}") }
     let keys = json_keys(json)
+    let uk = scim_unknown_key_error(keys,
+        ["schemas", "Operations"], "PatchOp")
+    if !uk.is_empty() { return .Err(uk) }
     let schemas_r = scim_decode_schemas(json, keys, SCIM_PATCH_SCHEMA)
     match schemas_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
     let ops_r = json_array_items(json, keys, "Operations")
@@ -1282,6 +1979,9 @@ pub fn scim_patch_decode(json: str) -> Result<ScimPatch, str> {
         e = json_object_error(raw, 524288)
         if !e.is_empty() { return .Err("scim: operation entry: ${e}") }
         let item_keys = json_keys(raw)
+        let uk = scim_unknown_key_error(item_keys,
+            ["op", "path", "value"], "PatchOp operation")
+        if !uk.is_empty() { return .Err(uk) }
         let op_r = req_str(raw, item_keys, "op")
         let op = match op_r { .Ok(v) => v, .Err(m) => return .Err(m) }
         let path_r = opt_str(raw, item_keys, "path")
