@@ -231,6 +231,24 @@ Package {
 }
 ```
 
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-sso` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-sso"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-sso/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
+
 ## Quick start
 
 Provisioning: decode a create-user request, store the user,

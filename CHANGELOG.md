@@ -3,7 +3,9 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## Unreleased
+## [Unreleased]
+
+## [0.1.0] - 2027-01-01
 
 - Audit fixes: SAML ECDSA `SignatureMethod` allowlist uses the
   assigned `2001/04/xmldsig-more#ecdsa-*` URIs (the
@@ -232,8 +234,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
-## [0.1.0] - 2026-12-31
-
 ### Added
 
 - SCIM 2.0 User and Group resource encode/decode (RFC 7643 core
@@ -250,5 +250,18 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   presence and shape policy. Signature verification is not
   implemented in this stage and response verification fails
   closed; see the README limits.
+
+### Honest limits
+
+- XML Signature verification is not implemented: canonicalization
+  and cryptographic verification do not happen here,
+  `verify_saml_response` always returns `Err` after its profile
+  and presence checks, and unverified parse output must never be
+  trusted for sign-in. Do not build a login on this stage yet.
+  POST binding only (no HTTP-Redirect), encrypted assertions
+  refused, SCIM core User/Group only; transport, client
+  authentication, tenant stamping, uniqueness, and storage are
+  the caller's, and the replay stores are single-host references.
+  Unaudited; review before use.
 
 Tested with Blood toolchain 0.0.28.
