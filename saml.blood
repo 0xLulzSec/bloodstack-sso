@@ -180,7 +180,7 @@ pub fn b64_encode(bs: Vec<u8>) -> str {
         else { buf.push_byte(61) }
         i = i + 3
     }
-    buf.to_str() ?? ""
+    buf_str(buf)
 }
 
 priv fn b64std_val(b: u8) -> i64 {
@@ -253,7 +253,7 @@ pub fn xml_escape(s: str) -> str {
         else { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf_str(buf)
 }
 
 // ---------- strict XML parser (no DTD, no entities beyond the
@@ -1172,7 +1172,7 @@ priv fn hex_lower_encode(bs: Vec<u8>) -> str {
         buf.push_byte(digits.byte((bs[i] & 15).to_u64()))
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf_str(buf)
 }
 
 priv fn sha256_hex(data: str) -> str {
@@ -1557,7 +1557,7 @@ priv fn xml_strip_ws(s: str) -> str {
         if b != 32 && b != 9 && b != 10 && b != 13 { buf.push_byte(b) }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf_str(buf)
 }
 
 priv fn b64_decoded_len(text: str) -> u64 {
@@ -2010,6 +2010,15 @@ priv fn saml_signatures_of(parent: XmlNode, scope: str) -> Result<Vec<SamlSignat
     let signature_value = match signature_value_r {
         .Ok(v) => v,
         .Err(m) => return .Err(m),
+    }
+    // Strict base64 at parse time, not only in the presence
+    // policy: a SignatureValue of "not!base64" must not parse
+    // as a signed response for any caller reading signatures[].
+    if !b64_value_present(digest_value) {
+        return .Err("saml: DigestValue is absent or not base64")
+    }
+    if !b64_value_present(signature_value) {
+        return .Err("saml: SignatureValue is absent or not base64")
     }
     out.push(SamlSignatureInfo {
         scope: scope.clone(),
@@ -2666,7 +2675,7 @@ priv fn form_url_decode(value: str) -> Result<str, str> {
             i = i + 1
         }
     }
-    .Ok(buf.to_str() ?? "")
+    .Ok(buf_str(buf))
 }
 
 pub fn parse_saml_acs_post(body: str) -> Result<SamlAcsPost, str> {
@@ -2797,7 +2806,7 @@ priv fn saml_digest_method_allowed(alg: str) -> bool {
 // present, every present signature must name allowlisted
 // canonicalization, signature, and digest algorithms (SHA-1 and
 // HMAC methods are refused), its Reference must name the element
-// that carries it ("" or "#<id>"), its transforms must stay
+// that carries it ("#<id>" exactly; "" is refused), transforms stay
 // within the enveloped-signature and exclusive-canonicalization
 // set, and DigestValue and SignatureValue must be present
 // base64. On success returns which scopes are signed, e.g.

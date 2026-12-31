@@ -476,6 +476,21 @@ priv fn scim_user_error(user: ScimUser) -> str {
     }
     e = scim_text_error(user.display_name, "displayName", 512, false)
     if !e.is_empty() { return e }
+    // Single-line identity/profile fields refuse tab/newline/CR
+    // too (scim_text_error allows them for formatted postal
+    // values): a newline here is log/header injection downstream.
+    if has_control(user.display_name) || has_control(user.nick_name)
+        || has_control(user.title) || has_control(user.user_type)
+        || has_control(user.preferred_language)
+        || has_control(user.locale) || has_control(user.timezone)
+        || has_control(user.name.formatted)
+        || has_control(user.name.given_name)
+        || has_control(user.name.family_name)
+        || has_control(user.name.middle_name)
+        || has_control(user.name.honorific_prefix)
+        || has_control(user.name.honorific_suffix) {
+        return "scim: profile field contains a control character"
+    }
     e = scim_text_error(user.nick_name, "nickName", 256, false)
     if !e.is_empty() { return e }
     e = scim_text_error(user.profile_url, "profileUrl", 2048, false)
@@ -1179,13 +1194,18 @@ pub fn scim_user_tenant_key(tenant_id: str, user: ScimUser) -> Result<str, str> 
     if user.tenant_id != tenant_id {
         return .Err("scim: user is not in the caller tenant")
     }
-    let identity = if !user.external_id.is_empty() {
-        user.external_id.clone()
-    } else {
-        user.user_name.clone()
-    }
-    if identity.is_empty() { return .Err("scim: user identity is empty") }
-    .Ok("${tenant_id}\n${case_fold(identity)}")
+    // The whole resource is validated, so a hand-built user
+    // whose userName carries a newline (the key separator) or
+    // another control cannot forge a second key segment.
+    e = scim_user_error(user)
+    if !e.is_empty() { return .Err(e) }
+    // userName is the unique attribute (RFC 7643 section
+    // 4.1.1). Keying on externalId when present let two users
+    // with one userName and different externalIds hold
+    // different keys, bypassing userName uniqueness for any
+    // caller using this as the unique key. externalId
+    // uniqueness, where wanted, is a separate index.
+    .Ok("${tenant_id}\n${case_fold(user.user_name)}")
 }
 
 pub fn scim_group_tenant_key(tenant_id: str, group: ScimGroup) -> Result<str, str> {
@@ -1194,13 +1214,11 @@ pub fn scim_group_tenant_key(tenant_id: str, group: ScimGroup) -> Result<str, st
     if group.tenant_id != tenant_id {
         return .Err("scim: group is not in the caller tenant")
     }
-    let identity = if !group.external_id.is_empty() {
-        group.external_id.clone()
-    } else {
-        group.display_name.clone()
-    }
-    if identity.is_empty() { return .Err("scim: group identity is empty") }
-    .Ok("${tenant_id}\n${case_fold(identity)}")
+    e = scim_group_error(group)
+    if !e.is_empty() { return .Err(e) }
+    // displayName, for the same reason as userName above:
+    // externalId must not shadow the group identity key.
+    .Ok("${tenant_id}\n${case_fold(group.display_name)}")
 }
 
 // ---------- ListResponse (RFC 7644 section 3.4.2) ----------
@@ -1744,8 +1762,17 @@ priv fn scim_patch_path_error(path: str) -> str {
         if !tail.is_empty() && !tail.starts_with(".") {
             return "scim: patch path is malformed"
         }
+        if tail == "." {
+            return "scim: patch path is malformed"
+        }
         if tail.len() > 1 {
             let sub = tail[1..tail.len()].clone()
+            // Exactly one sub-attribute: emails[...].value.extra
+            // addresses nothing in the core schema and reads as
+            // value to a truncating applier.
+            if sub.contains(".") || sub.contains(":") {
+                return "scim: patch path is malformed"
+            }
             let sub_e = filter_attr_path_error(sub)
             if !sub_e.is_empty() { return "scim: patch path is malformed" }
             if scim_patch_sub_refused(sub) {
