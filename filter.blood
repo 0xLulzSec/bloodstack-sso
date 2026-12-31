@@ -1,0 +1,859 @@
+namespace bloodstack_sso
+
+// SCIM 2.0 filter language (RFC 7644 section 3.4.2.2): a strict
+// recursive-descent parser producing a flat node arena, a
+// canonical re-encoding, and an evaluator over decoded User and
+// Group resources.
+//
+// Grammar covered: attribute expressions with eq, ne, co, sw,
+// ew, gt, lt, ge, le, and pr; and / or / not with not > and > or
+// precedence and parentheses; value paths such as
+// emails[type eq "work" and value co "@example.com"]; URN
+// qualified attribute paths; string, number, boolean, and null
+// comparison values. Attribute names and operators are
+// case-insensitive per the RFC and are stored as written.
+//
+// Evaluation follows RFC 7644: string comparisons are
+// case-insensitive (the core schema marks no attribute
+// caseExact), a comparison against a multi-valued attribute
+// matches when any value matches, ne matches when a value is
+// present and none equals, and eq null matches an absent
+// attribute.
+
+pub struct ScimFilterNode {
+    pub kind: str
+    pub attr_path: str
+    pub operator: str
+    pub value_kind: str
+    pub value_text: str
+    pub value_bool: bool
+    pub sub_attr: str
+    pub left: i64
+    pub right: i64
+}
+
+pub struct ScimFilter {
+    pub nodes: Vec<ScimFilterNode>
+    pub root: u64
+}
+
+priv struct FilterParser {
+    input: str
+    pos: u64
+    nodes: Vec<ScimFilterNode>
+    depth: u64
+}
+
+priv fn filter_node(kind: str) -> ScimFilterNode {
+    ScimFilterNode {
+        kind: kind.clone(), attr_path: "", operator: "",
+        value_kind: "", value_text: "", value_bool: false,
+        sub_attr: "", left: -1, right: -1,
+    }
+}
+
+priv fn FilterParser.skip_ws(mut p: FilterParser) {
+    loop {
+        if p.pos >= p.input.len() { break }
+        let b = p.input.byte(p.pos)
+        if b == 32 || b == 9 { p.pos = p.pos + 1 }
+        else { break }
+    }
+}
+
+priv fn filter_word_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 36
+}
+
+// True when the next token is exactly this word (case-insensitive,
+// not a prefix of a longer attribute name).
+priv fn FilterParser.peek_word(p: FilterParser, word: str) -> bool {
+    let pos = p.pos
+    loop {
+        if pos >= p.input.len() { break }
+        let b = p.input.byte(pos)
+        if b == 32 || b == 9 { pos = pos + 1 }
+        else { break }
+    }
+    if pos + word.len() > p.input.len() { return false }
+    let slice = p.input[pos..pos + word.len()]
+    if !eq_ignore_case(slice, word) { return false }
+    let after = pos + word.len()
+    if after < p.input.len() && filter_word_char(p.input.byte(after)) {
+        return false
+    }
+    true
+}
+
+priv fn FilterParser.take_word(mut p: FilterParser, word: str) -> bool {
+    if !p.peek_word(word) { return false }
+    p.skip_ws()
+    p.pos = p.pos + word.len()
+    true
+}
+
+priv fn FilterParser.add_node(mut p: FilterParser, move node: ScimFilterNode) -> Result<i64, str> {
+    if p.nodes.len() >= 256 { return .Err("scim filter: too many nodes") }
+    p.nodes.push(move node)
+    .Ok((p.nodes.len() - 1).to_i64())
+}
+
+priv fn filter_attr_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 36
+        || b == 58 || b == 46
+}
+
+priv fn filter_attr_path_error(path: str) -> str {
+    if path.is_empty() || path.len() > 512 {
+        return "scim filter: attribute path length is out of range"
+    }
+    if path.starts_with(".") || path.ends_with(".") || path.contains("..") {
+        return "scim filter: attribute path is malformed"
+    }
+    let tail = path.clone()
+    if path.contains(":") {
+        if !ascii_lower(path).starts_with("urn:") {
+            return "scim filter: qualified attribute path must be a urn"
+        }
+        // The attribute name follows the last colon of the URN.
+        let i = path.len()
+        loop {
+            if i == 0 { break }
+            i = i - 1
+            if path.byte(i) == 58 {
+                tail = path[i + 1..path.len()].clone()
+                break
+            }
+        }
+        if tail.is_empty() {
+            return "scim filter: attribute path is malformed"
+        }
+    }
+    let segments = tail.split(".")
+    if segments.len() > 2 {
+        return "scim filter: attribute path is too deep"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= segments.len() { break }
+        let segment = segments[i]
+        if segment.is_empty() {
+            return "scim filter: attribute path is malformed"
+        }
+        let first = segment.byte(0)
+        let first_ok = (first >= 65 && first <= 90)
+            || (first >= 97 && first <= 122) || first == 95 || first == 36
+        if !first_ok {
+            return "scim filter: attribute name is malformed"
+        }
+        i = i + 1
+    }
+    ""
+}
+
+// The attribute name (with sub-attribute) a path addresses, URN
+// prefix stripped and lowercased, for evaluation.
+priv fn filter_attr_key(path: str) -> str {
+    let tail = path.clone()
+    if path.contains(":") {
+        let i = path.len()
+        loop {
+            if i == 0 { break }
+            i = i - 1
+            if path.byte(i) == 58 {
+                tail = path[i + 1..path.len()].clone()
+                break
+            }
+        }
+    }
+    ascii_lower(tail)
+}
+
+priv fn FilterParser.parse_attr_path(mut p: FilterParser) -> Result<str, str> {
+    p.skip_ws()
+    let start = p.pos
+    loop {
+        if p.pos >= p.input.len() { break }
+        if !filter_attr_char(p.input.byte(p.pos)) { break }
+        p.pos = p.pos + 1
+    }
+    if p.pos == start { return .Err("scim filter: attribute name expected") }
+    let path = p.input[start..p.pos].clone()
+    let e = filter_attr_path_error(path)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(path)
+}
+
+// JSON string literal as a comparison value, with the full escape
+// set including surrogate pairs.
+priv fn FilterParser.parse_string(mut p: FilterParser) -> Result<str, str> {
+    if p.pos >= p.input.len() || p.input.byte(p.pos) != 34 {
+        return .Err("scim filter: string value expected")
+    }
+    p.pos = p.pos + 1
+    let out = Vec.new<u8>()
+    loop {
+        if p.pos >= p.input.len() {
+            return .Err("scim filter: string value is not closed")
+        }
+        let b = p.input.byte(p.pos)
+        if b == 34 {
+            p.pos = p.pos + 1
+            break
+        }
+        if b < 32 {
+            return .Err("scim filter: string value holds a control character")
+        }
+        if b != 92 {
+            out.push(b)
+            p.pos = p.pos + 1
+            continue
+        }
+        if p.pos + 1 >= p.input.len() {
+            return .Err("scim filter: string escape is truncated")
+        }
+        let esc = p.input.byte(p.pos + 1)
+        if esc == 34 { out.push(34); p.pos = p.pos + 2 }
+        else if esc == 92 { out.push(92); p.pos = p.pos + 2 }
+        else if esc == 47 { out.push(47); p.pos = p.pos + 2 }
+        else if esc == 98 { out.push(8); p.pos = p.pos + 2 }
+        else if esc == 102 { out.push(12); p.pos = p.pos + 2 }
+        else if esc == 110 { out.push(10); p.pos = p.pos + 2 }
+        else if esc == 114 { out.push(13); p.pos = p.pos + 2 }
+        else if esc == 116 { out.push(9); p.pos = p.pos + 2 }
+        else if esc == 117 {
+            if p.pos + 5 >= p.input.len() {
+                return .Err("scim filter: unicode escape is truncated")
+            }
+            let code: i64 = 0
+            let j: u64 = 0
+            loop {
+                if j >= 4 { break }
+                let hv = hex_val(p.input.byte(p.pos + 2 + j))
+                if hv < 0 {
+                    return .Err("scim filter: unicode escape is malformed")
+                }
+                code = code * 16 + hv
+                j = j + 1
+            }
+            p.pos = p.pos + 6
+            if code >= 55296 && code <= 56319 {
+                // High surrogate: a low surrogate must follow.
+                if p.pos + 5 >= p.input.len()
+                    || p.input.byte(p.pos) != 92
+                    || p.input.byte(p.pos + 1) != 117 {
+                    return .Err("scim filter: surrogate pair is incomplete")
+                }
+                let low: i64 = 0
+                j = 0
+                loop {
+                    if j >= 4 { break }
+                    let hv = hex_val(p.input.byte(p.pos + 2 + j))
+                    if hv < 0 {
+                        return .Err("scim filter: unicode escape is malformed")
+                    }
+                    low = low * 16 + hv
+                    j = j + 1
+                }
+                if low < 56320 || low > 57343 {
+                    return .Err("scim filter: surrogate pair is malformed")
+                }
+                p.pos = p.pos + 6
+                code = 65536 + (code - 55296) * 1024 + (low - 56320)
+            }
+            let pushed_r = utf8_push(mut out, code)
+            match pushed_r {
+                .Ok(_) => {},
+                .Err(m) => return .Err(m),
+            }
+        } else {
+            return .Err("scim filter: string escape is refused")
+        }
+        if out.len() > 4096 {
+            return .Err("scim filter: string value is too long")
+        }
+    }
+    str_of_bytes(out)
+}
+
+priv fn FilterParser.parse_number(mut p: FilterParser) -> Result<str, str> {
+    let start = p.pos
+    if p.pos < p.input.len() && p.input.byte(p.pos) == 45 {
+        p.pos = p.pos + 1
+    }
+    if p.pos >= p.input.len()
+        || p.input.byte(p.pos) < 48 || p.input.byte(p.pos) > 57 {
+        return .Err("scim filter: number value is malformed")
+    }
+    if p.input.byte(p.pos) == 48 {
+        p.pos = p.pos + 1
+    } else {
+        loop {
+            if p.pos >= p.input.len() { break }
+            let b = p.input.byte(p.pos)
+            if b < 48 || b > 57 { break }
+            p.pos = p.pos + 1
+        }
+    }
+    if p.pos < p.input.len() && p.input.byte(p.pos) == 46 {
+        p.pos = p.pos + 1
+        if p.pos >= p.input.len()
+            || p.input.byte(p.pos) < 48 || p.input.byte(p.pos) > 57 {
+            return .Err("scim filter: number value is malformed")
+        }
+        loop {
+            if p.pos >= p.input.len() { break }
+            let b = p.input.byte(p.pos)
+            if b < 48 || b > 57 { break }
+            p.pos = p.pos + 1
+        }
+    }
+    if p.pos < p.input.len()
+        && (p.input.byte(p.pos) == 101 || p.input.byte(p.pos) == 69) {
+        p.pos = p.pos + 1
+        if p.pos < p.input.len()
+            && (p.input.byte(p.pos) == 43 || p.input.byte(p.pos) == 45) {
+            p.pos = p.pos + 1
+        }
+        if p.pos >= p.input.len()
+            || p.input.byte(p.pos) < 48 || p.input.byte(p.pos) > 57 {
+            return .Err("scim filter: number value is malformed")
+        }
+        loop {
+            if p.pos >= p.input.len() { break }
+            let b = p.input.byte(p.pos)
+            if b < 48 || b > 57 { break }
+            p.pos = p.pos + 1
+        }
+    }
+    .Ok(p.input[start..p.pos].clone())
+}
+
+priv fn FilterParser.parse_primary(mut p: FilterParser) -> Result<i64, str> {
+    p.depth = p.depth + 1
+    if p.depth > 32 { return .Err("scim filter: nesting too deep") }
+    p.skip_ws()
+    if p.pos < p.input.len() && p.input.byte(p.pos) == 40 {
+        p.pos = p.pos + 1
+        let inner_r = p.parse_or()
+        let inner = match inner_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        p.skip_ws()
+        if p.pos >= p.input.len() || p.input.byte(p.pos) != 41 {
+            return .Err("scim filter: closing parenthesis expected")
+        }
+        p.pos = p.pos + 1
+        p.depth = p.depth - 1
+        return .Ok(inner)
+    }
+    let path_r = p.parse_attr_path()
+    let path = match path_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    p.skip_ws()
+    if p.pos < p.input.len() && p.input.byte(p.pos) == 91 {
+        // Value path: attrPath "[" valFilter "]" ["." attrName]
+        p.pos = p.pos + 1
+        let inner_r = p.parse_or()
+        let inner = match inner_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        p.skip_ws()
+        if p.pos >= p.input.len() || p.input.byte(p.pos) != 93 {
+            return .Err("scim filter: closing bracket expected")
+        }
+        p.pos = p.pos + 1
+        let sub_attr = ""
+        if p.pos < p.input.len() && p.input.byte(p.pos) == 46 {
+            p.pos = p.pos + 1
+            let sub_r = p.parse_attr_path()
+            let sub = match sub_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if sub.contains(".") || sub.contains(":") {
+                return .Err("scim filter: value path sub-attribute is malformed")
+            }
+            sub_attr = sub
+        }
+        let node = filter_node("value_path")
+        node.attr_path = path
+        node.sub_attr = sub_attr
+        node.left = inner
+        p.depth = p.depth - 1
+        return p.add_node(move node)
+    }
+    let operators = ["eq", "ne", "co", "sw", "ew", "gt", "lt", "ge", "le", "pr"]
+    let operator = ""
+    let oi: u64 = 0
+    loop {
+        if oi >= operators.len() { break }
+        if p.take_word(operators[oi]) {
+            operator = operators[oi].clone()
+            break
+        }
+        oi = oi + 1
+    }
+    if operator.is_empty() {
+        return .Err("scim filter: comparison operator expected after ${path}")
+    }
+    if operator == "pr" {
+        let node = filter_node("present")
+        node.attr_path = path
+        node.operator = "pr"
+        p.depth = p.depth - 1
+        return p.add_node(move node)
+    }
+    p.skip_ws()
+    let node = filter_node("compare")
+    node.attr_path = path
+    node.operator = operator.clone()
+    if p.pos < p.input.len() && p.input.byte(p.pos) == 34 {
+        let value_r = p.parse_string()
+        let value = match value_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        node.value_kind = "string"
+        node.value_text = value
+    } else if p.take_word("true") {
+        node.value_kind = "boolean"
+        node.value_bool = true
+    } else if p.take_word("false") {
+        node.value_kind = "boolean"
+        node.value_bool = false
+    } else if p.take_word("null") {
+        node.value_kind = "null"
+    } else {
+        let value_r = p.parse_number()
+        let value = match value_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        node.value_kind = "number"
+        node.value_text = value
+    }
+    if (operator == "co" || operator == "sw" || operator == "ew")
+        && node.value_kind != "string" {
+        return .Err("scim filter: ${operator} needs a string value")
+    }
+    p.depth = p.depth - 1
+    p.add_node(move node)
+}
+
+priv fn FilterParser.parse_unary(mut p: FilterParser) -> Result<i64, str> {
+    if p.take_word("not") {
+        p.skip_ws()
+        if p.pos >= p.input.len() || p.input.byte(p.pos) != 40 {
+            return .Err("scim filter: not must be followed by a parenthesized filter")
+        }
+        p.pos = p.pos + 1
+        p.depth = p.depth + 1
+        if p.depth > 32 { return .Err("scim filter: nesting too deep") }
+        let inner_r = p.parse_or()
+        let inner = match inner_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        p.skip_ws()
+        if p.pos >= p.input.len() || p.input.byte(p.pos) != 41 {
+            return .Err("scim filter: closing parenthesis expected")
+        }
+        p.pos = p.pos + 1
+        p.depth = p.depth - 1
+        let node = filter_node("not")
+        node.left = inner
+        return p.add_node(move node)
+    }
+    p.parse_primary()
+}
+
+priv fn FilterParser.parse_and(mut p: FilterParser) -> Result<i64, str> {
+    let left_r = p.parse_unary()
+    let left = match left_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    loop {
+        if !p.take_word("and") { break }
+        let right_r = p.parse_unary()
+        let right = match right_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let node = filter_node("and")
+        node.left = left
+        node.right = right
+        let joined_r = p.add_node(move node)
+        left = match joined_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    }
+    .Ok(left)
+}
+
+priv fn FilterParser.parse_or(mut p: FilterParser) -> Result<i64, str> {
+    let left_r = p.parse_and()
+    let left = match left_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    loop {
+        if !p.take_word("or") { break }
+        let right_r = p.parse_and()
+        let right = match right_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let node = filter_node("or")
+        node.left = left
+        node.right = right
+        let joined_r = p.add_node(move node)
+        left = match joined_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    }
+    .Ok(left)
+}
+
+pub fn scim_filter_parse(input: str) -> Result<ScimFilter, str> {
+    if input.is_empty() || input.len() > 4096 {
+        return .Err("scim filter: length is out of range")
+    }
+    if has_control(input) {
+        return .Err("scim filter: contains a control character")
+    }
+    let parser = FilterParser {
+        input: input.clone(), pos: 0,
+        nodes: Vec.new<ScimFilterNode>(), depth: 0,
+    }
+    let root_r = parser.parse_or()
+    let root = match root_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    parser.skip_ws()
+    if parser.pos != parser.input.len() {
+        return .Err("scim filter: trailing content at byte ${parser.pos}")
+    }
+    .Ok(ScimFilter { nodes: parser.nodes, root: root.to_u64() })
+}
+
+priv fn scim_filter_node_string(filter: ScimFilter, index: i64) -> str {
+    if index < 0 || index.to_u64() >= filter.nodes.len() { return "" }
+    let node = filter.nodes[index.to_u64()]
+    if node.kind == "compare" {
+        let value = if node.value_kind == "string" {
+            json_str(node.value_text)
+        } else if node.value_kind == "boolean" {
+            "${node.value_bool}"
+        } else if node.value_kind == "null" {
+            "null"
+        } else {
+            node.value_text.clone()
+        }
+        return "${node.attr_path} ${node.operator} ${value}"
+    }
+    if node.kind == "present" {
+        return "${node.attr_path} pr"
+    }
+    if node.kind == "value_path" {
+        let inner = scim_filter_node_string(filter, node.left)
+        let suffix = if node.sub_attr.is_empty() {
+            ""
+        } else {
+            ".${node.sub_attr}"
+        }
+        return "${node.attr_path}[${inner}]${suffix}"
+    }
+    if node.kind == "not" {
+        return "not (${scim_filter_node_string(filter, node.left)})"
+    }
+    "(${scim_filter_node_string(filter, node.left)} ${node.kind} ${scim_filter_node_string(filter, node.right)})"
+}
+
+// Canonical text form; parsing it yields the same canonical form.
+pub fn scim_filter_to_string(filter: ScimFilter) -> str {
+    scim_filter_node_string(filter, filter.root.to_i64())
+}
+
+// ---------- evaluation ----------
+
+priv struct FilterValue {
+    kind: str
+    text: str
+    boolean: bool
+}
+
+priv struct FilterField {
+    path: str
+    values: Vec<FilterValue>
+}
+
+priv struct FilterElement {
+    attr: str
+    fields: Vec<FilterField>
+}
+
+priv struct FilterDocument {
+    fields: Vec<FilterField>
+    elements: Vec<FilterElement>
+}
+
+priv fn filter_str_value(text: str) -> FilterValue {
+    FilterValue { kind: "string", text: text.clone(), boolean: false }
+}
+
+priv fn filter_bool_value(value: bool) -> FilterValue {
+    FilterValue { kind: "boolean", text: "", boolean: value }
+}
+
+priv fn filter_add_field(mut doc: FilterDocument, path: str, value: str) {
+    if value.is_empty() { return }
+    let i: u64 = 0
+    loop {
+        if i >= doc.fields.len() { break }
+        if doc.fields[i].path == path {
+            doc.fields[i].values.push(filter_str_value(value))
+            return
+        }
+        i = i + 1
+    }
+    doc.fields.push(FilterField {
+        path: path.clone(),
+        values: [filter_str_value(value)],
+    })
+}
+
+priv fn filter_add_bool_field(mut doc: FilterDocument, path: str, value: bool) {
+    doc.fields.push(FilterField {
+        path: path.clone(),
+        values: [filter_bool_value(value)],
+    })
+}
+
+priv fn filter_add_multi(mut doc: FilterDocument, attr: str, values: Vec<ScimMultiValue>) {
+    let i: u64 = 0
+    loop {
+        if i >= values.len() { break }
+        let v = values[i]
+        filter_add_field(mut doc, attr, v.value)
+        filter_add_field(mut doc, "${attr}.value", v.value)
+        filter_add_field(mut doc, "${attr}.display", v.display)
+        filter_add_field(mut doc, "${attr}.type", v.kind)
+        filter_add_field(mut doc, "${attr}.$$ref", v.ref_url)
+        let element = FilterDocument {
+            fields: Vec.new<FilterField>(),
+            elements: Vec.new<FilterElement>(),
+        }
+        filter_add_field(mut element, "value", v.value)
+        filter_add_field(mut element, "display", v.display)
+        filter_add_field(mut element, "type", v.kind)
+        filter_add_field(mut element, "$$ref", v.ref_url)
+        filter_add_bool_field(mut element, "primary", v.primary)
+        doc.elements.push(FilterElement { attr: attr.clone(), fields: element.fields })
+        i = i + 1
+    }
+    if !values.is_empty() {
+        let any_primary = false
+        let j: u64 = 0
+        loop {
+            if j >= values.len() { break }
+            if values[j].primary { any_primary = true }
+            j = j + 1
+        }
+        filter_add_bool_field(mut doc, "${attr}.primary", any_primary)
+    }
+}
+
+priv fn filter_add_meta(mut doc: FilterDocument, meta: ScimMeta) {
+    filter_add_field(mut doc, "meta.resourcetype", meta.resource_type)
+    filter_add_field(mut doc, "meta.created", meta.created)
+    filter_add_field(mut doc, "meta.lastmodified", meta.last_modified)
+    filter_add_field(mut doc, "meta.location", meta.location)
+    filter_add_field(mut doc, "meta.version", meta.version)
+}
+
+priv fn scim_user_document(user: ScimUser) -> FilterDocument {
+    let doc = FilterDocument {
+        fields: Vec.new<FilterField>(),
+        elements: Vec.new<FilterElement>(),
+    }
+    filter_add_field(mut doc, "id", user.id)
+    filter_add_field(mut doc, "externalid", user.external_id)
+    filter_add_field(mut doc, "username", user.user_name)
+    filter_add_field(mut doc, "displayname", user.display_name)
+    filter_add_field(mut doc, "nickname", user.nick_name)
+    filter_add_field(mut doc, "profileurl", user.profile_url)
+    filter_add_field(mut doc, "title", user.title)
+    filter_add_field(mut doc, "usertype", user.user_type)
+    filter_add_field(mut doc, "preferredlanguage", user.preferred_language)
+    filter_add_field(mut doc, "locale", user.locale)
+    filter_add_field(mut doc, "timezone", user.timezone)
+    if user.has_active {
+        filter_add_bool_field(mut doc, "active", user.active)
+    }
+    filter_add_field(mut doc, "name.formatted", user.name.formatted)
+    filter_add_field(mut doc, "name.givenname", user.name.given_name)
+    filter_add_field(mut doc, "name.familyname", user.name.family_name)
+    filter_add_field(mut doc, "name.middlename", user.name.middle_name)
+    filter_add_field(mut doc, "name.honorificprefix", user.name.honorific_prefix)
+    filter_add_field(mut doc, "name.honorificsuffix", user.name.honorific_suffix)
+    filter_add_multi(mut doc, "emails", user.emails)
+    filter_add_multi(mut doc, "phonenumbers", user.phone_numbers)
+    filter_add_multi(mut doc, "groups", user.groups)
+    let i: u64 = 0
+    loop {
+        if i >= user.addresses.len() { break }
+        let a = user.addresses[i]
+        filter_add_field(mut doc, "addresses.formatted", a.formatted)
+        filter_add_field(mut doc, "addresses.streetaddress", a.street_address)
+        filter_add_field(mut doc, "addresses.locality", a.locality)
+        filter_add_field(mut doc, "addresses.region", a.region_name)
+        filter_add_field(mut doc, "addresses.postalcode", a.postal_code)
+        filter_add_field(mut doc, "addresses.country", a.country)
+        filter_add_field(mut doc, "addresses.type", a.kind)
+        let element = FilterDocument {
+            fields: Vec.new<FilterField>(),
+            elements: Vec.new<FilterElement>(),
+        }
+        filter_add_field(mut element, "formatted", a.formatted)
+        filter_add_field(mut element, "streetaddress", a.street_address)
+        filter_add_field(mut element, "locality", a.locality)
+        filter_add_field(mut element, "region", a.region_name)
+        filter_add_field(mut element, "postalcode", a.postal_code)
+        filter_add_field(mut element, "country", a.country)
+        filter_add_field(mut element, "type", a.kind)
+        filter_add_bool_field(mut element, "primary", a.primary)
+        doc.elements.push(FilterElement { attr: "addresses", fields: element.fields })
+        i = i + 1
+    }
+    filter_add_meta(mut doc, user.meta)
+    doc
+}
+
+priv fn scim_group_document(group: ScimGroup) -> FilterDocument {
+    let doc = FilterDocument {
+        fields: Vec.new<FilterField>(),
+        elements: Vec.new<FilterElement>(),
+    }
+    filter_add_field(mut doc, "id", group.id)
+    filter_add_field(mut doc, "externalid", group.external_id)
+    filter_add_field(mut doc, "displayname", group.display_name)
+    let i: u64 = 0
+    loop {
+        if i >= group.members.len() { break }
+        let m = group.members[i]
+        filter_add_field(mut doc, "members", m.value)
+        filter_add_field(mut doc, "members.value", m.value)
+        filter_add_field(mut doc, "members.display", m.display)
+        filter_add_field(mut doc, "members.type", m.kind)
+        filter_add_field(mut doc, "members.$$ref", m.ref_url)
+        let element = FilterDocument {
+            fields: Vec.new<FilterField>(),
+            elements: Vec.new<FilterElement>(),
+        }
+        filter_add_field(mut element, "value", m.value)
+        filter_add_field(mut element, "display", m.display)
+        filter_add_field(mut element, "type", m.kind)
+        filter_add_field(mut element, "$$ref", m.ref_url)
+        doc.elements.push(FilterElement { attr: "members", fields: element.fields })
+        i = i + 1
+    }
+    filter_add_meta(mut doc, group.meta)
+    doc
+}
+
+priv fn filter_field_values(doc: FilterDocument, path: str) -> Vec<FilterValue> {
+    let i: u64 = 0
+    loop {
+        if i >= doc.fields.len() { break }
+        if doc.fields[i].path == path {
+            return doc.fields[i].values.clone()
+        }
+        i = i + 1
+    }
+    Vec.new<FilterValue>()
+}
+
+priv fn filter_compare_one(operator: str, actual: FilterValue, node: ScimFilterNode) -> bool {
+    if node.value_kind == "boolean" {
+        if actual.kind != "boolean" { return false }
+        if operator == "eq" { return actual.boolean == node.value_bool }
+        if operator == "ne" { return actual.boolean != node.value_bool }
+        return false
+    }
+    if node.value_kind == "number" {
+        let actual_parsed = (try std.num.parse_f64(actual.text)).ok()
+        if actual.kind != "string" || actual_parsed is .None {
+            return false
+        }
+        let actual_number = actual_parsed ?? 0.0
+        let wanted_number = std.num.parse_f64(node.value_text) ?? 0.0
+        if operator == "eq" { return actual_number == wanted_number }
+        if operator == "ne" { return actual_number != wanted_number }
+        if operator == "gt" { return actual_number > wanted_number }
+        if operator == "lt" { return actual_number < wanted_number }
+        if operator == "ge" { return actual_number >= wanted_number }
+        if operator == "le" { return actual_number <= wanted_number }
+        return false
+    }
+    if actual.kind != "string" { return false }
+    let a = ascii_lower(actual.text)
+    let b = ascii_lower(node.value_text)
+    if operator == "eq" { return a == b }
+    if operator == "ne" { return a != b }
+    if operator == "co" { return a.contains(b) }
+    if operator == "sw" { return a.starts_with(b) }
+    if operator == "ew" { return a.ends_with(b) }
+    if operator == "gt" { return a > b }
+    if operator == "lt" { return a < b }
+    if operator == "ge" { return a >= b }
+    if operator == "le" { return a <= b }
+    false
+}
+
+priv fn filter_eval_node(filter: ScimFilter, index: i64, doc: FilterDocument) -> bool {
+    if index < 0 || index.to_u64() >= filter.nodes.len() { return false }
+    let node = filter.nodes[index.to_u64()]
+    if node.kind == "and" {
+        return filter_eval_node(filter, node.left, doc)
+            && filter_eval_node(filter, node.right, doc)
+    }
+    if node.kind == "or" {
+        return filter_eval_node(filter, node.left, doc)
+            || filter_eval_node(filter, node.right, doc)
+    }
+    if node.kind == "not" {
+        return !filter_eval_node(filter, node.left, doc)
+    }
+    if node.kind == "value_path" {
+        let attr = filter_attr_key(node.attr_path)
+        let i: u64 = 0
+        loop {
+            if i >= doc.elements.len() { break }
+            let element = doc.elements[i]
+            if element.attr == attr {
+                let element_doc = FilterDocument {
+                    fields: element.fields.clone(),
+                    elements: Vec.new<FilterElement>(),
+                }
+                if filter_eval_node(filter, node.left, element_doc) {
+                    if node.sub_attr.is_empty() { return true }
+                    let values = filter_field_values(
+                        element_doc, ascii_lower(node.sub_attr))
+                    if !values.is_empty() { return true }
+                }
+            }
+            i = i + 1
+        }
+        return false
+    }
+    let values = filter_field_values(doc, filter_attr_key(node.attr_path))
+    if node.kind == "present" {
+        return !values.is_empty()
+    }
+    if node.value_kind == "null" {
+        if node.operator == "eq" { return values.is_empty() }
+        if node.operator == "ne" { return !values.is_empty() }
+        return false
+    }
+    if values.is_empty() { return false }
+    if node.operator == "ne" {
+        // Present, and no value equals the comparison value.
+        let i: u64 = 0
+        loop {
+            if i >= values.len() { break }
+            let eq_node = node
+            eq_node.operator = "eq"
+            if filter_compare_one("eq", values[i], eq_node) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    let i: u64 = 0
+    loop {
+        if i >= values.len() { break }
+        if filter_compare_one(node.operator, values[i], node) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn scim_filter_matches_user(filter: ScimFilter, user: ScimUser) -> bool {
+    filter_eval_node(filter, filter.root.to_i64(), scim_user_document(user))
+}
+
+pub fn scim_filter_matches_group(filter: ScimFilter, group: ScimGroup) -> bool {
+    filter_eval_node(filter, filter.root.to_i64(), scim_group_document(group))
+}

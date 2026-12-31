@@ -1,0 +1,104 @@
+namespace bloodstack_sso
+
+// Runnable example: SCIM provisioning messages and a SAML
+// AuthnRequest, built and checked offline. Run with: blood run
+pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let now: i64 = 1893456000
+
+    // 1. A SCIM user, encoded for a provisioning client. The
+    //    public encoding strips the write-only password.
+    let user = ScimUser.new("bjensen@example.com")
+    user.id = "2819c223-7f76-453a-919d-413861904646"
+    user.external_id = "701984"
+    user.display_name = "Barbara Jensen"
+    user.has_active = true
+    user.active = true
+    user.password = "example-password-change-me"
+    user.name.given_name = "Barbara"
+    user.name.family_name = "Jensen"
+    user.emails.push(ScimMultiValue.of("bjensen@example.com", "work", true))
+    user.emails.push(ScimMultiValue.of("babs@home.example.com", "home", false))
+    user.meta.resource_type = "User"
+    user.meta.created = "2010-01-23T04:56:22Z"
+    user.meta.location = "https://example.com/v2/Users/2819c223-7f76-453a-919d-413861904646"
+    let user_json = match scim_user_encode_public(user) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("user encode failed: ${m}\n")?
+            return
+        },
+    }
+    std.sys.Stdio.write_out("SCIM user (${SCIM_CONTENT_TYPE}):\n${user_json}\n\n")?
+
+    // 2. Decode it back and run a provisioning filter over it.
+    let decoded = match scim_user_decode(user_json) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("user decode failed: ${m}\n")?
+            return
+        },
+    }
+    let filter_text = "emails[type eq \"work\" and value co \"@example.com\"] and active eq true"
+    let filter = match scim_filter_parse(filter_text) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("filter parse failed: ${m}\n")?
+            return
+        },
+    }
+    std.sys.Stdio.write_out("filter ${scim_filter_to_string(filter)} matches ${decoded.user_name}: ${scim_filter_matches_user(filter, decoded)}\n\n")?
+
+    // 3. A group with the user as a member, in a ListResponse.
+    let group = ScimGroup.new("Tour Guides")
+    group.id = "5c8ee283-08c4-47b2-b29f-0571a5a335b8"
+    group.members.push(ScimGroupMember {
+        value: user.id.clone(),
+        ref_url: "https://example.com/v2/Users/${user.id}",
+        display: "Barbara Jensen",
+        kind: "User",
+    })
+    let group_json = match scim_group_encode(group) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("group encode failed: ${m}\n")?
+            return
+        },
+    }
+    let list = ScimListResponse {
+        total_results: 1,
+        start_index: 1,
+        items_per_page: 1,
+        resources: [group_json],
+    }
+    let list_json = match scim_list_encode(list) {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("list encode failed: ${m}\n")?
+            return
+        },
+    }
+    std.sys.Stdio.write_out("SCIM group list:\n${list_json}\n\n")?
+
+    // 4. Begin SAML SP-initiated SSO. Store the pending request
+    //    server-side bound to the browser session and serve the
+    //    POST form; match the response against it exactly once.
+    let sp = SamlSpConfig {
+        entity_id: "https://app.example.com/saml",
+        acs_url: "https://app.example.com/saml/acs",
+        name_id_format: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+    }
+    let idp = SamlIdpConfig {
+        entity_id: "https://idp.example.com/entity",
+        sso_url: "https://idp.example.com/sso",
+    }
+    let request = match saml_begin_authn_request_random(sp, idp, now, 600, "relay-1", false, false)? {
+        .Ok(v) => v,
+        .Err(m) => {
+            std.sys.Stdio.write_out("saml begin failed: ${m}\n")?
+            return
+        },
+    }
+    std.sys.Stdio.write_out("SAML AuthnRequest ${request.id} (expires ${request.expires_at}):\n${request.xml}\n\n")?
+    std.sys.Stdio.write_out("POST form field: SAMLRequest to ${idp.sso_url}\n")?
+    std.sys.Stdio.write_out("Response verification fails closed in this stage: XML Signature verification is not implemented, so no response is accepted for sign-in yet.\n")?
+}

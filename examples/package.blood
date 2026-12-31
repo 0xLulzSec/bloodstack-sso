@@ -1,0 +1,10 @@
+/// Runnable example for bloodstack_sso; not part of the library.
+Package {
+    name: "bloodstack_sso_example"
+    version: "0.1.0"
+    entry: "bloodstack_sso.main"
+    caps: [.Stdio, .Random]
+    deps: [
+        Dep { name: "bloodstack_sso", source: .Path { path: ".." }, caps: [] }
+    ]
+}

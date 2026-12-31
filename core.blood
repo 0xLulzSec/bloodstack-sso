@@ -1,0 +1,378 @@
+namespace bloodstack_sso
+
+// Enterprise single sign-on and provisioning for Blood
+// applications: SCIM 2.0 (RFC 7643/7644) user and group resources
+// with the RFC 7644 filter language, and SAML 2.0 Web Browser SSO
+// service-provider messages, in pure Blood with no dependencies
+// beyond the standard library.
+//
+// This package performs no network I/O. The caller owns HTTPS,
+// authentication of the provisioning client, storage, and the
+// clock; every function here builds or validates one message and
+// returns Result<_, str>, failing closed on malformed input.
+// Unaudited; review before use.
+
+// ---------- byte and encoding primitives ----------
+
+pub fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn str_of_bytes(bs: Vec<u8>) -> Result<str, str> {
+    let buf = std.bytes.Bytes.new()
+    for b in bs { buf.push_byte(b) }
+    let r = try buf.to_str()
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid utf-8"),
+    }
+}
+
+priv fn bytes_slice(bs: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = start
+    loop {
+        if i >= end || i >= bs.len() { break }
+        out.push(bs[i])
+        i = i + 1
+    }
+    out
+}
+
+const B64URL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+pub fn b64url_encode(bs: Vec<u8>) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= bs.len() { break }
+        let b0 = bs[i].to_u64()
+        let has1 = i + 1 < bs.len()
+        let has2 = i + 2 < bs.len()
+        let b1 = if has1 { bs[i + 1].to_u64() } else { 0 }
+        let b2 = if has2 { bs[i + 2].to_u64() } else { 0 }
+        buf.push_byte(B64URL.byte(b0 >> 2))
+        buf.push_byte(B64URL.byte(((b0 & 3) << 4) | (b1 >> 4)))
+        if has1 { buf.push_byte(B64URL.byte(((b1 & 15) << 2) | (b2 >> 6))) }
+        if has2 { buf.push_byte(B64URL.byte(b2 & 63)) }
+        i = i + 3
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+pub fn json_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { buf.push_str("\\\"") }
+        else if b == 92 { buf.push_str("\\\\") }
+        else if b == 8 { buf.push_str("\\b") }
+        else if b == 12 { buf.push_str("\\f") }
+        else if b == 10 { buf.push_str("\\n") }
+        else if b == 13 { buf.push_str("\\r") }
+        else if b == 9 { buf.push_str("\\t") }
+        else if b < 32 {
+            buf.push_str("\\u00")
+            buf.push_byte(hex_upper(b >> 4))
+            buf.push_byte(hex_upper(b & 15))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn json_str(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+// ---------- shared validation ----------
+
+priv fn has_control(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+        i = i + 1
+    }
+    false
+}
+
+priv fn has_space_or_control(s: str) -> bool {
+    s.contains(" ") || has_control(s)
+}
+
+// Returns "" when valid, else a reason. Only https is accepted,
+// plus http on loopback hosts for local development. Fragments,
+// userinfo, spaces, and controls are refused.
+priv fn secure_url_error(url: str, allow_query: bool) -> str {
+    if url.is_empty() { return "url is empty" }
+    if url.len() > 2048 { return "url is too long" }
+    if has_space_or_control(url) { return "url contains space or control" }
+    if url.contains("#") { return "url must not contain a fragment" }
+    if !allow_query && url.contains("?") { return "url must not contain a query" }
+    let scheme_end = (try url.find("://")).ok()
+    if scheme_end is .None { return "url has no scheme" }
+    let se = scheme_end ?? 0
+    let scheme = url[0..se]
+    if scheme != "https" && scheme != "http" { return "url scheme must be https" }
+    let rest = url[se + 3..url.len()]
+    if rest.is_empty() { return "url has no host" }
+    let auth_end = rest.len()
+    let slash = (try rest.find("/")).ok()
+    if slash is .Some(idx) && idx < auth_end { auth_end = idx }
+    let quest = (try rest.find("?")).ok()
+    if quest is .Some(idx) && idx < auth_end { auth_end = idx }
+    let authority = rest[0..auth_end]
+    if authority.is_empty() { return "url has no host" }
+    if authority.contains("@") { return "url must not contain userinfo" }
+    let host = authority.clone()
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok()
+        if close is .None { return "url host is malformed" }
+        let ci = close ?? 0
+        host = authority[0..ci + 1].clone()
+        let tail = authority[ci + 1..authority.len()]
+        if !tail.is_empty() {
+            if !tail.starts_with(":") { return "url authority is malformed" }
+            let port = tail[1..tail.len()]
+            if port.is_empty() || port.len() > 5 { return "url port is malformed" }
+            let pv = std.num.parse_u64(port) ?? 0
+            if pv == 0 || pv > 65535 || "${pv}" != port { return "url port is malformed" }
+        }
+    } else {
+        let colon = (try authority.find(":")).ok()
+        if colon is .Some(ci) {
+            host = authority[0..ci].clone()
+            let port = authority[ci + 1..authority.len()]
+            if port.is_empty() || port.len() > 5 { return "url port is malformed" }
+            let pv = std.num.parse_u64(port) ?? 0
+            if pv == 0 || pv > 65535 || "${pv}" != port { return "url port is malformed" }
+        }
+        if host.is_empty() { return "url has no host" }
+        let i: u64 = 0
+        loop {
+            if i >= host.len() { break }
+            let b = host.byte(i)
+            let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45 || b == 46
+            if !ok { return "url host is malformed" }
+            i = i + 1
+        }
+        if host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+            return "url host is malformed"
+        }
+    }
+    if scheme == "http" {
+        let lower = std.text.ascii_lower_str(host)
+        let loopback = lower == "localhost" || lower.ends_with(".localhost")
+            || lower == "127.0.0.1" || lower == "[::1]"
+        if !loopback { return "http is allowed on loopback hosts only" }
+    }
+    ""
+}
+
+pub fn url_is_secure(url: str) -> bool {
+    secure_url_error(url, true).is_empty()
+}
+
+priv fn entropy_error(entropy: Vec<u8>, min_bytes: u64) -> str {
+    if entropy.len() < min_bytes { return "entropy is too short" }
+    if entropy.len() > 128 { return "entropy is too long" }
+    let all_same = true
+    let i: u64 = 1
+    loop {
+        if i >= entropy.len() { break }
+        if entropy[i] != entropy[0] { all_same = false }
+        i = i + 1
+    }
+    if all_same { return "entropy looks degenerate" }
+    ""
+}
+
+priv fn now_error(now: i64) -> str {
+    if now <= 0 || now > 4102444800 { return "time is out of range" }
+    ""
+}
+
+priv fn ttl_error(ttl: i64, min_ttl: i64, max_ttl: i64) -> str {
+    if ttl < min_ttl || ttl > max_ttl { return "ttl is out of range" }
+    ""
+}
+
+// ---------- strict JSON object access ----------
+// Duplicate keys are refused, field types are checked exactly, and
+// trailing content after the document is refused. A field that is
+// present with the wrong type is an error, never a silent default.
+
+priv fn json_keys(json: str) -> Vec<str> {
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let keys = Vec.new<str>()
+    loop {
+        let f = (try cur.next_field()).ok() ?? .None
+        if f is .None { break }
+        let fld = match f { .Some(v) => v, .None => break }
+        let kn = (try fld.key_str()).ok() ?? ""
+        keys.push(kn)
+    }
+    keys
+}
+
+priv fn json_object_error(json: str, cap: u64) -> str {
+    if json.is_empty() { return "json is empty" }
+    if json.len() > cap { return "json is too large" }
+    let doc = (try std.json.Doc.parse(json)).ok()
+    if doc is .None { return "json is malformed" }
+    let d = match doc { .Some(v) => v, .None => return "json is malformed" }
+    if !(d.root().kind() is .Object) { return "json root must be an object" }
+    let keys = json_keys(json)
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        let j = i + 1
+        loop {
+            if j >= keys.len() { break }
+            if keys[i] == keys[j] { return "json has a duplicate key" }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn json_str_field(json: str, keys: Vec<str>, key: str, required: bool) -> Result<Option<str>, str> {
+    if !keys.contains(key) {
+        if required { return .Err("json field is absent: ${key}") }
+        return .Ok(.None)
+    }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let v = (try cur.opt_str(key)).ok() ?? .None
+    if v is .None { return .Err("json field must be a string: ${key}") }
+    .Ok(v)
+}
+
+priv fn json_bool_field(json: str, keys: Vec<str>, key: str) -> Result<Option<bool>, str> {
+    if !keys.contains(key) { return .Ok(.None) }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let v = (try cur.opt_bool(key)).ok() ?? .None
+    if v is .None { return .Err("json field must be a boolean: ${key}") }
+    .Ok(v)
+}
+
+priv fn json_i64_field(json: str, keys: Vec<str>, key: str, required: bool) -> Result<Option<i64>, str> {
+    if !keys.contains(key) {
+        if required { return .Err("json field is absent: ${key}") }
+        return .Ok(.None)
+    }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let v = (try cur.opt_i64(key)).ok() ?? .None
+    if v is .None { return .Err("json field must be an integer: ${key}") }
+    .Ok(v)
+}
+
+priv fn json_str_array_field(json: str, keys: Vec<str>, key: str) -> Result<Option<Vec<str>>, str> {
+    if !keys.contains(key) { return .Ok(.None) }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let field = (try cur.opt_field(key)).ok() ?? .None
+    if field is .None { return .Err("json field is unreadable: ${key}") }
+    let arr = match field { .Some(v) => v, .None => cur }
+    let kind = (try arr.kind()).ok() ?? .Null
+    if !(kind is .Array) { return .Err("json field must be an array: ${key}") }
+    let out = Vec.new<str>()
+    loop {
+        let e = (try arr.next_elem()).ok() ?? .None
+        if e is .None { break }
+        let elem = match e { .Some(v) => v, .None => break }
+        let v = (try elem.as_str()).ok()
+        if v is .None { return .Err("json array must hold strings: ${key}") }
+        out.push(v ?? "")
+        if out.len() > 256 { return .Err("json array is too large: ${key}") }
+    }
+    .Ok(.Some(out))
+}
+
+// Raw JSON text of one field value, for nested objects. The value
+// is re-validated by the caller with json_object_error.
+priv fn json_field_raw(json: str, keys: Vec<str>, key: str) -> Result<Option<str>, str> {
+    if !keys.contains(key) { return .Ok(.None) }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let field = (try cur.opt_field(key)).ok() ?? .None
+    if field is .None { return .Err("json field is unreadable: ${key}") }
+    let node = match field { .Some(v) => v, .None => cur }
+    let raw = (try node.raw()).ok()
+    if raw is .None { return .Err("json field is unreadable: ${key}") }
+    let raw_bytes = Vec.new<u8>()
+    for b in raw ?? [] { raw_bytes.push(b) }
+    let text_r = str_of_bytes(raw_bytes)
+    match text_r {
+        .Ok(v) => .Ok(.Some(v)),
+        .Err(m) => .Err(m),
+    }
+}
+
+// Raw JSON text of each element of an array field.
+priv fn json_array_items(json: str, keys: Vec<str>, key: str) -> Result<Option<Vec<str>>, str> {
+    if !keys.contains(key) { return .Ok(.None) }
+    let cur = std.json.Cursor.new(bytes_of(json))
+    let field = (try cur.opt_field(key)).ok() ?? .None
+    if field is .None { return .Err("json field is unreadable: ${key}") }
+    let arr = match field { .Some(v) => v, .None => cur }
+    let kind = (try arr.kind()).ok() ?? .Null
+    if !(kind is .Array) { return .Err("json field must be an array: ${key}") }
+    let out = Vec.new<str>()
+    loop {
+        let e = (try arr.next_elem()).ok() ?? .None
+        if e is .None { break }
+        let elem = match e { .Some(v) => v, .None => break }
+        let raw = (try elem.raw()).ok()
+        if raw is .None { return .Err("json array element is unreadable: ${key}") }
+        let raw_bytes = Vec.new<u8>()
+        for b in raw ?? [] { raw_bytes.push(b) }
+        let text_r = str_of_bytes(raw_bytes)
+        match text_r {
+            .Ok(v) => out.push(v),
+            .Err(m) => return .Err(m),
+        }
+        if out.len() > 1024 { return .Err("json array is too large: ${key}") }
+    }
+    .Ok(.Some(out))
+}
+
+priv fn req_str(json: str, keys: Vec<str>, key: str) -> Result<str, str> {
+    let r = json_str_field(json, keys, key, true)
+    match r {
+        .Ok(v) => .Ok(v ?? ""),
+        .Err(m) => .Err(m),
+    }
+}
+
+priv fn opt_str(json: str, keys: Vec<str>, key: str) -> Result<str, str> {
+    let r = json_str_field(json, keys, key, false)
+    match r {
+        .Ok(v) => .Ok(v ?? ""),
+        .Err(m) => .Err(m),
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn eq_ignore_case(a: str, b: str) -> bool {
+    ascii_lower(a) == ascii_lower(b)
+}

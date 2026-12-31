@@ -1,0 +1,1063 @@
+namespace bloodstack_sso
+
+// SCIM 2.0 provisioning (RFC 7643 core schema, RFC 7644
+// protocol): User and Group resource encode/decode, ListResponse,
+// Error, and PatchOp messages. Decoding is strict about types,
+// duplicate keys, required attributes, and primary-value
+// uniqueness; unknown attributes are tolerated so extension
+// schemas round-trip at the caller's layer, but every known
+// attribute present with the wrong type is refused. Encoding
+// omits empty optional attributes and refuses values the decoder
+// would refuse, so encode/decode round-trips.
+//
+// The caller owns transport and authorization: serve these over
+// HTTPS with application/scim+json, authenticate the provisioning
+// client, and never return a password attribute to a client
+// (scim_user_encode_public strips it).
+
+pub const SCIM_USER_SCHEMA: str = "urn:ietf:params:scim:schemas:core:2.0:User"
+pub const SCIM_GROUP_SCHEMA: str = "urn:ietf:params:scim:schemas:core:2.0:Group"
+pub const SCIM_LIST_SCHEMA: str = "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+pub const SCIM_ERROR_SCHEMA: str = "urn:ietf:params:scim:api:messages:2.0:Error"
+pub const SCIM_PATCH_SCHEMA: str = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+pub const SCIM_CONTENT_TYPE: str = "application/scim+json"
+
+// ---------- resource shapes ----------
+
+pub struct ScimName {
+    pub formatted: str
+    pub given_name: str
+    pub family_name: str
+    pub middle_name: str
+    pub honorific_prefix: str
+    pub honorific_suffix: str
+}
+
+pub fn ScimName.empty() -> ScimName {
+    ScimName {
+        formatted: "", given_name: "", family_name: "",
+        middle_name: "", honorific_prefix: "", honorific_suffix: "",
+    }
+}
+
+// One entry of a multi-valued attribute (emails, phoneNumbers,
+// ims, photos, groups on a user). `kind` is the SCIM "type"
+// sub-attribute; `ref_url` is the "$" + "ref" attribute where the schema has one.
+pub struct ScimMultiValue {
+    pub value: str
+    pub display: str
+    pub kind: str
+    pub ref_url: str
+    pub primary: bool
+}
+
+pub fn ScimMultiValue.of(value: str, kind: str, primary: bool) -> ScimMultiValue {
+    ScimMultiValue {
+        value: value.clone(), display: "", kind: kind.clone(),
+        ref_url: "", primary: primary,
+    }
+}
+
+pub struct ScimAddress {
+    pub formatted: str
+    pub street_address: str
+    pub locality: str
+    pub region_name: str
+    pub postal_code: str
+    pub country: str
+    pub kind: str
+    pub primary: bool
+}
+
+pub fn ScimAddress.empty() -> ScimAddress {
+    ScimAddress {
+        formatted: "", street_address: "", locality: "", region_name: "",
+        postal_code: "", country: "", kind: "", primary: false,
+    }
+}
+
+pub struct ScimMeta {
+    pub resource_type: str
+    pub created: str
+    pub last_modified: str
+    pub location: str
+    pub version: str
+}
+
+pub fn ScimMeta.empty() -> ScimMeta {
+    ScimMeta {
+        resource_type: "", created: "", last_modified: "",
+        location: "", version: "",
+    }
+}
+
+pub struct ScimUser {
+    pub schemas: Vec<str>
+    pub id: str
+    pub external_id: str
+    pub user_name: str
+    pub display_name: str
+    pub nick_name: str
+    pub profile_url: str
+    pub title: str
+    pub user_type: str
+    pub preferred_language: str
+    pub locale: str
+    pub timezone: str
+    pub active: bool
+    pub has_active: bool
+    pub password: str
+    pub name: ScimName
+    pub emails: Vec<ScimMultiValue>
+    pub phone_numbers: Vec<ScimMultiValue>
+    pub addresses: Vec<ScimAddress>
+    pub groups: Vec<ScimMultiValue>
+    pub meta: ScimMeta
+}
+
+pub fn ScimUser.new(user_name: str) -> ScimUser {
+    ScimUser {
+        schemas: [SCIM_USER_SCHEMA],
+        id: "", external_id: "", user_name: user_name.clone(),
+        display_name: "", nick_name: "", profile_url: "", title: "",
+        user_type: "", preferred_language: "", locale: "", timezone: "",
+        active: true, has_active: false, password: "",
+        name: ScimName.empty(),
+        emails: Vec.new<ScimMultiValue>(),
+        phone_numbers: Vec.new<ScimMultiValue>(),
+        addresses: Vec.new<ScimAddress>(),
+        groups: Vec.new<ScimMultiValue>(),
+        meta: ScimMeta.empty(),
+    }
+}
+
+pub struct ScimGroupMember {
+    pub value: str
+    pub ref_url: str
+    pub display: str
+    pub kind: str
+}
+
+pub struct ScimGroup {
+    pub schemas: Vec<str>
+    pub id: str
+    pub external_id: str
+    pub display_name: str
+    pub members: Vec<ScimGroupMember>
+    pub meta: ScimMeta
+}
+
+pub fn ScimGroup.new(display_name: str) -> ScimGroup {
+    ScimGroup {
+        schemas: [SCIM_GROUP_SCHEMA],
+        id: "", external_id: "", display_name: display_name.clone(),
+        members: Vec.new<ScimGroupMember>(),
+        meta: ScimMeta.empty(),
+    }
+}
+
+// ---------- validation shared by encode and decode ----------
+
+priv fn scim_text_error(value: str, field: str, max_len: u64, required: bool) -> str {
+    if value.is_empty() {
+        if required { return "scim: ${field} is required" }
+        return ""
+    }
+    if value.len() > max_len { return "scim: ${field} is too long" }
+    // Tab and newline are legitimate in formatted values (a
+    // postal address, for one); other controls are refused.
+    let i: u64 = 0
+    loop {
+        if i >= value.len() { break }
+        let b = value.byte(i)
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+            return "scim: ${field} contains a control character"
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn scim_schemas_error(schemas: Vec<str>, core: str) -> str {
+    if schemas.len() > 16 { return "scim: too many schemas" }
+    let i: u64 = 0
+    loop {
+        if i >= schemas.len() { break }
+        let e = scim_text_error(schemas[i], "schemas", 256, true)
+        if !e.is_empty() { return e }
+        if has_space_or_control(schemas[i]) {
+            return "scim: schema urn contains space or control"
+        }
+        i = i + 1
+    }
+    if !schemas.is_empty() && !schemas.contains(core) {
+        return "scim: schemas does not include ${core}"
+    }
+    ""
+}
+
+priv fn scim_meta_error(meta: ScimMeta, resource_type: str) -> str {
+    let e = scim_text_error(meta.resource_type, "meta.resourceType", 64, false)
+    if !e.is_empty() { return e }
+    if !meta.resource_type.is_empty() && meta.resource_type != resource_type {
+        return "scim: meta.resourceType must be ${resource_type}"
+    }
+    if !meta.created.is_empty() && iso8601_parse(meta.created) is .Err(_) {
+        return "scim: meta.created is not an ISO 8601 timestamp"
+    }
+    if !meta.last_modified.is_empty() && iso8601_parse(meta.last_modified) is .Err(_) {
+        return "scim: meta.lastModified is not an ISO 8601 timestamp"
+    }
+    e = scim_text_error(meta.location, "meta.location", 2048, false)
+    if !e.is_empty() { return e }
+    if !meta.location.is_empty() && meta.location.contains("://")
+        && !url_is_secure(meta.location) {
+        return "scim: meta.location is not a secure url"
+    }
+    scim_text_error(meta.version, "meta.version", 256, false)
+}
+
+priv fn scim_multi_error(values: Vec<ScimMultiValue>, field: str, email: bool) -> str {
+    if values.len() > 64 { return "scim: ${field} holds too many values" }
+    let primaries: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= values.len() { break }
+        let v = values[i]
+        let e = scim_text_error(v.value, "${field}.value", 512, true)
+        if !e.is_empty() { return e }
+        if has_space_or_control(v.value) {
+            return "scim: ${field}.value contains space or control"
+        }
+        if email {
+            let at = (try v.value.find("@")).ok()
+            if at is .None || (at ?? 0) == 0 || (at ?? 0) + 1 >= v.value.len() {
+                return "scim: ${field}.value is not an email address"
+            }
+        }
+        e = scim_text_error(v.display, "${field}.display", 512, false)
+        if !e.is_empty() { return e }
+        e = scim_text_error(v.kind, "${field}.type", 64, false)
+        if !e.is_empty() { return e }
+        e = scim_text_error(v.ref_url, "${field}.$$ref", 2048, false)
+        if !e.is_empty() { return e }
+        if v.primary { primaries = primaries + 1 }
+        i = i + 1
+    }
+    if primaries > 1 { return "scim: ${field} holds more than one primary value" }
+    ""
+}
+
+priv fn scim_user_error(user: ScimUser) -> str {
+    let e = scim_schemas_error(user.schemas, SCIM_USER_SCHEMA)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.user_name, "userName", 256, true)
+    if !e.is_empty() { return e }
+    if has_space_or_control(user.user_name) {
+        return "scim: userName contains space or control"
+    }
+    e = scim_text_error(user.id, "id", 256, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.external_id, "externalId", 256, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.display_name, "displayName", 512, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.nick_name, "nickName", 256, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.profile_url, "profileUrl", 2048, false)
+    if !e.is_empty() { return e }
+    if !user.profile_url.is_empty() && !url_is_secure(user.profile_url) {
+        return "scim: profileUrl is not a secure url"
+    }
+    e = scim_text_error(user.title, "title", 256, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.user_type, "userType", 128, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.preferred_language, "preferredLanguage", 64, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.locale, "locale", 64, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.timezone, "timezone", 128, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.password, "password", 1024, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.name.formatted, "name.formatted", 512, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.name.given_name, "name.givenName", 256, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.name.family_name, "name.familyName", 256, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.name.middle_name, "name.middleName", 256, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.name.honorific_prefix, "name.honorificPrefix", 64, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(user.name.honorific_suffix, "name.honorificSuffix", 64, false)
+    if !e.is_empty() { return e }
+    e = scim_multi_error(user.emails, "emails", true)
+    if !e.is_empty() { return e }
+    e = scim_multi_error(user.phone_numbers, "phoneNumbers", false)
+    if !e.is_empty() { return e }
+    e = scim_multi_error(user.groups, "groups", false)
+    if !e.is_empty() { return e }
+    if user.addresses.len() > 64 { return "scim: addresses holds too many values" }
+    let primaries: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= user.addresses.len() { break }
+        let a = user.addresses[i]
+        e = scim_text_error(a.formatted, "addresses.formatted", 1024, false)
+        if !e.is_empty() { return e }
+        e = scim_text_error(a.street_address, "addresses.streetAddress", 512, false)
+        if !e.is_empty() { return e }
+        e = scim_text_error(a.locality, "addresses.locality", 256, false)
+        if !e.is_empty() { return e }
+        e = scim_text_error(a.region_name, "addresses.region", 256, false)
+        if !e.is_empty() { return e }
+        e = scim_text_error(a.postal_code, "addresses.postalCode", 64, false)
+        if !e.is_empty() { return e }
+        e = scim_text_error(a.country, "addresses.country", 64, false)
+        if !e.is_empty() { return e }
+        e = scim_text_error(a.kind, "addresses.type", 64, false)
+        if !e.is_empty() { return e }
+        if a.primary { primaries = primaries + 1 }
+        i = i + 1
+    }
+    if primaries > 1 { return "scim: addresses holds more than one primary value" }
+    scim_meta_error(user.meta, "User")
+}
+
+priv fn scim_group_error(group: ScimGroup) -> str {
+    let e = scim_schemas_error(group.schemas, SCIM_GROUP_SCHEMA)
+    if !e.is_empty() { return e }
+    e = scim_text_error(group.display_name, "displayName", 512, true)
+    if !e.is_empty() { return e }
+    e = scim_text_error(group.id, "id", 256, false)
+    if !e.is_empty() { return e }
+    e = scim_text_error(group.external_id, "externalId", 256, false)
+    if !e.is_empty() { return e }
+    if group.members.len() > 1024 { return "scim: members holds too many values" }
+    let i: u64 = 0
+    loop {
+        if i >= group.members.len() { break }
+        let m = group.members[i]
+        e = scim_text_error(m.value, "members.value", 256, true)
+        if !e.is_empty() { return e }
+        e = scim_text_error(m.ref_url, "members.$$ref", 2048, false)
+        if !e.is_empty() { return e }
+        e = scim_text_error(m.display, "members.display", 512, false)
+        if !e.is_empty() { return e }
+        e = scim_text_error(m.kind, "members.type", 64, false)
+        if !e.is_empty() { return e }
+        if !m.kind.is_empty() && m.kind != "User" && m.kind != "Group" {
+            return "scim: members.type must be User or Group"
+        }
+        i = i + 1
+    }
+    scim_meta_error(group.meta, "Group")
+}
+
+// ---------- encoding ----------
+
+priv fn scim_schemas_json(schemas: Vec<str>, core: str) -> str {
+    let effective: Vec<str> = if schemas.is_empty() {
+        [core.clone()]
+    } else {
+        schemas.clone()
+    }
+    let parts = Vec.new<str>()
+    for schema in effective { parts.push(json_str(schema)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn scim_push_str(mut parts: Vec<str>, key: str, value: str) {
+    if !value.is_empty() {
+        parts.push("${json_str(key)}:${json_str(value)}")
+    }
+}
+
+priv fn scim_name_json(name: ScimName) -> str {
+    let parts = Vec.new<str>()
+    scim_push_str(mut parts, "formatted", name.formatted)
+    scim_push_str(mut parts, "givenName", name.given_name)
+    scim_push_str(mut parts, "familyName", name.family_name)
+    scim_push_str(mut parts, "middleName", name.middle_name)
+    scim_push_str(mut parts, "honorificPrefix", name.honorific_prefix)
+    scim_push_str(mut parts, "honorificSuffix", name.honorific_suffix)
+    if parts.is_empty() { return "" }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn scim_multi_json(values: Vec<ScimMultiValue>) -> str {
+    let items = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= values.len() { break }
+        let v = values[i]
+        let parts = Vec.new<str>()
+        parts.push("\"value\":${json_str(v.value)}")
+        scim_push_str(mut parts, "display", v.display)
+        scim_push_str(mut parts, "type", v.kind)
+        scim_push_str(mut parts, "$$ref", v.ref_url)
+        if v.primary { parts.push("\"primary\":true") }
+        items.push("{${std.text.join(parts, ",")}}")
+        i = i + 1
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn scim_addresses_json(values: Vec<ScimAddress>) -> str {
+    let items = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= values.len() { break }
+        let a = values[i]
+        let parts = Vec.new<str>()
+        scim_push_str(mut parts, "formatted", a.formatted)
+        scim_push_str(mut parts, "streetAddress", a.street_address)
+        scim_push_str(mut parts, "locality", a.locality)
+        scim_push_str(mut parts, "region", a.region_name)
+        scim_push_str(mut parts, "postalCode", a.postal_code)
+        scim_push_str(mut parts, "country", a.country)
+        scim_push_str(mut parts, "type", a.kind)
+        if a.primary { parts.push("\"primary\":true") }
+        items.push("{${std.text.join(parts, ",")}}")
+        i = i + 1
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn scim_meta_json(meta: ScimMeta) -> str {
+    let parts = Vec.new<str>()
+    scim_push_str(mut parts, "resourceType", meta.resource_type)
+    scim_push_str(mut parts, "created", meta.created)
+    scim_push_str(mut parts, "lastModified", meta.last_modified)
+    scim_push_str(mut parts, "location", meta.location)
+    scim_push_str(mut parts, "version", meta.version)
+    if parts.is_empty() { return "" }
+    "{${std.text.join(parts, ",")}}"
+}
+
+pub fn scim_user_encode(user: ScimUser) -> Result<str, str> {
+    let e = scim_user_error(user)
+    if !e.is_empty() { return .Err(e) }
+    let parts = Vec.new<str>()
+    parts.push("\"schemas\":${scim_schemas_json(user.schemas, SCIM_USER_SCHEMA)}")
+    scim_push_str(mut parts, "id", user.id)
+    scim_push_str(mut parts, "externalId", user.external_id)
+    parts.push("\"userName\":${json_str(user.user_name)}")
+    let name_json = scim_name_json(user.name)
+    if !name_json.is_empty() { parts.push("\"name\":${name_json}") }
+    scim_push_str(mut parts, "displayName", user.display_name)
+    scim_push_str(mut parts, "nickName", user.nick_name)
+    scim_push_str(mut parts, "profileUrl", user.profile_url)
+    scim_push_str(mut parts, "title", user.title)
+    scim_push_str(mut parts, "userType", user.user_type)
+    scim_push_str(mut parts, "preferredLanguage", user.preferred_language)
+    scim_push_str(mut parts, "locale", user.locale)
+    scim_push_str(mut parts, "timezone", user.timezone)
+    if user.has_active {
+        parts.push("\"active\":${user.active}")
+    }
+    scim_push_str(mut parts, "password", user.password)
+    if !user.emails.is_empty() {
+        parts.push("\"emails\":${scim_multi_json(user.emails)}")
+    }
+    if !user.phone_numbers.is_empty() {
+        parts.push("\"phoneNumbers\":${scim_multi_json(user.phone_numbers)}")
+    }
+    if !user.addresses.is_empty() {
+        parts.push("\"addresses\":${scim_addresses_json(user.addresses)}")
+    }
+    if !user.groups.is_empty() {
+        parts.push("\"groups\":${scim_multi_json(user.groups)}")
+    }
+    let meta_json = scim_meta_json(user.meta)
+    if !meta_json.is_empty() { parts.push("\"meta\":${meta_json}") }
+    .Ok("{${std.text.join(parts, ",")}}")
+}
+
+// Encode for return to a client: the write-only password
+// attribute is stripped, per RFC 7643 section 4.1.2.
+pub fn scim_user_encode_public(user: ScimUser) -> Result<str, str> {
+    let redacted = ScimUser {
+        schemas: user.schemas.clone(),
+        id: user.id.clone(),
+        external_id: user.external_id.clone(),
+        user_name: user.user_name.clone(),
+        display_name: user.display_name.clone(),
+        nick_name: user.nick_name.clone(),
+        profile_url: user.profile_url.clone(),
+        title: user.title.clone(),
+        user_type: user.user_type.clone(),
+        preferred_language: user.preferred_language.clone(),
+        locale: user.locale.clone(),
+        timezone: user.timezone.clone(),
+        active: user.active,
+        has_active: user.has_active,
+        password: "",
+        name: user.name.clone(),
+        emails: user.emails.clone(),
+        phone_numbers: user.phone_numbers.clone(),
+        addresses: user.addresses.clone(),
+        groups: user.groups.clone(),
+        meta: user.meta.clone(),
+    }
+    scim_user_encode(redacted)
+}
+
+pub fn scim_group_encode(group: ScimGroup) -> Result<str, str> {
+    let e = scim_group_error(group)
+    if !e.is_empty() { return .Err(e) }
+    let parts = Vec.new<str>()
+    parts.push("\"schemas\":${scim_schemas_json(group.schemas, SCIM_GROUP_SCHEMA)}")
+    scim_push_str(mut parts, "id", group.id)
+    scim_push_str(mut parts, "externalId", group.external_id)
+    parts.push("\"displayName\":${json_str(group.display_name)}")
+    if !group.members.is_empty() {
+        let items = Vec.new<str>()
+        let i: u64 = 0
+        loop {
+            if i >= group.members.len() { break }
+            let m = group.members[i]
+            let member_parts = Vec.new<str>()
+            member_parts.push("\"value\":${json_str(m.value)}")
+            scim_push_str(mut member_parts, "$$ref", m.ref_url)
+            scim_push_str(mut member_parts, "display", m.display)
+            scim_push_str(mut member_parts, "type", m.kind)
+            items.push("{${std.text.join(member_parts, ",")}}")
+            i = i + 1
+        }
+        parts.push("\"members\":[${std.text.join(items, ",")}]")
+    }
+    let meta_json = scim_meta_json(group.meta)
+    if !meta_json.is_empty() { parts.push("\"meta\":${meta_json}") }
+    .Ok("{${std.text.join(parts, ",")}}")
+}
+
+// ---------- decoding ----------
+
+priv fn scim_decode_schemas(json: str, keys: Vec<str>, core: str) -> Result<Vec<str>, str> {
+    let r = json_str_array_field(json, keys, "schemas")
+    let found = match r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if found is .None { return .Ok([core.clone()]) }
+    let schemas = found ?? Vec.new<str>()
+    if schemas.is_empty() { return .Err("scim: schemas must not be empty") }
+    let e = scim_schemas_error(schemas, core)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(schemas)
+}
+
+priv fn scim_decode_meta(json: str, keys: Vec<str>) -> Result<ScimMeta, str> {
+    let r = json_field_raw(json, keys, "meta")
+    let found = match r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if found is .None { return .Ok(ScimMeta.empty()) }
+    let raw = found ?? ""
+    let e = json_object_error(raw, 16384)
+    if !e.is_empty() { return .Err("scim: meta: ${e}") }
+    let meta_keys = json_keys(raw)
+    let resource_type_r = opt_str(raw, meta_keys, "resourceType")
+    let resource_type = match resource_type_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let created_r = opt_str(raw, meta_keys, "created")
+    let created = match created_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let modified_r = opt_str(raw, meta_keys, "lastModified")
+    let last_modified = match modified_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let location_r = opt_str(raw, meta_keys, "location")
+    let location = match location_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let version_r = opt_str(raw, meta_keys, "version")
+    let version = match version_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    .Ok(ScimMeta {
+        resource_type: resource_type,
+        created: created,
+        last_modified: last_modified,
+        location: location,
+        version: version,
+    })
+}
+
+priv fn scim_decode_multi(json: str, keys: Vec<str>, field: str) -> Result<Vec<ScimMultiValue>, str> {
+    let r = json_array_items(json, keys, field)
+    let found = match r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let out = Vec.new<ScimMultiValue>()
+    if found is .None { return .Ok(out) }
+    let items = found ?? Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= items.len() { break }
+        let raw = items[i]
+        let e = json_object_error(raw, 16384)
+        if !e.is_empty() { return .Err("scim: ${field} entry: ${e}") }
+        let item_keys = json_keys(raw)
+        let value_r = req_str(raw, item_keys, "value")
+        let value = match value_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let display_r = opt_str(raw, item_keys, "display")
+        let display = match display_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let kind_r = opt_str(raw, item_keys, "type")
+        let kind = match kind_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let ref_r = opt_str(raw, item_keys, "$$ref")
+        let ref_url = match ref_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let primary_r = json_bool_field(raw, item_keys, "primary")
+        let primary_found = match primary_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        out.push(ScimMultiValue {
+            value: value,
+            display: display,
+            kind: kind,
+            ref_url: ref_url,
+            primary: primary_found ?? false,
+        })
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+priv fn scim_decode_name(json: str, keys: Vec<str>) -> Result<ScimName, str> {
+    let r = json_field_raw(json, keys, "name")
+    let found = match r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if found is .None { return .Ok(ScimName.empty()) }
+    let raw = found ?? ""
+    let e = json_object_error(raw, 16384)
+    if !e.is_empty() { return .Err("scim: name: ${e}") }
+    let name_keys = json_keys(raw)
+    let formatted_r = opt_str(raw, name_keys, "formatted")
+    let formatted = match formatted_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let given_r = opt_str(raw, name_keys, "givenName")
+    let given_name = match given_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let family_r = opt_str(raw, name_keys, "familyName")
+    let family_name = match family_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let middle_r = opt_str(raw, name_keys, "middleName")
+    let middle_name = match middle_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let prefix_r = opt_str(raw, name_keys, "honorificPrefix")
+    let honorific_prefix = match prefix_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let suffix_r = opt_str(raw, name_keys, "honorificSuffix")
+    let honorific_suffix = match suffix_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    .Ok(ScimName {
+        formatted: formatted,
+        given_name: given_name,
+        family_name: family_name,
+        middle_name: middle_name,
+        honorific_prefix: honorific_prefix,
+        honorific_suffix: honorific_suffix,
+    })
+}
+
+priv fn scim_decode_addresses(json: str, keys: Vec<str>) -> Result<Vec<ScimAddress>, str> {
+    let r = json_array_items(json, keys, "addresses")
+    let found = match r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let out = Vec.new<ScimAddress>()
+    if found is .None { return .Ok(out) }
+    let items = found ?? Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= items.len() { break }
+        let raw = items[i]
+        let e = json_object_error(raw, 16384)
+        if !e.is_empty() { return .Err("scim: addresses entry: ${e}") }
+        let item_keys = json_keys(raw)
+        let formatted_r = opt_str(raw, item_keys, "formatted")
+        let formatted = match formatted_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let street_r = opt_str(raw, item_keys, "streetAddress")
+        let street_address = match street_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let locality_r = opt_str(raw, item_keys, "locality")
+        let locality = match locality_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let region_r = opt_str(raw, item_keys, "region")
+        let region_value = match region_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let postal_r = opt_str(raw, item_keys, "postalCode")
+        let postal_code = match postal_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let country_r = opt_str(raw, item_keys, "country")
+        let country = match country_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let kind_r = opt_str(raw, item_keys, "type")
+        let kind = match kind_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let primary_r = json_bool_field(raw, item_keys, "primary")
+        let primary_found = match primary_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        out.push(ScimAddress {
+            formatted: formatted,
+            street_address: street_address,
+            locality: locality,
+            region_name: region_value,
+            postal_code: postal_code,
+            country: country,
+            kind: kind,
+            primary: primary_found ?? false,
+        })
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+pub fn scim_user_decode(json: str) -> Result<ScimUser, str> {
+    let e = json_object_error(json, 262144)
+    if !e.is_empty() { return .Err("scim: ${e}") }
+    let keys = json_keys(json)
+    let schemas_r = scim_decode_schemas(json, keys, SCIM_USER_SCHEMA)
+    let schemas = match schemas_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let user = ScimUser.new("")
+    user.schemas = schemas
+    let id_r = opt_str(json, keys, "id")
+    user.id = match id_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let external_r = opt_str(json, keys, "externalId")
+    user.external_id = match external_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let user_name_r = req_str(json, keys, "userName")
+    user.user_name = match user_name_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let display_r = opt_str(json, keys, "displayName")
+    user.display_name = match display_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let nick_r = opt_str(json, keys, "nickName")
+    user.nick_name = match nick_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let profile_r = opt_str(json, keys, "profileUrl")
+    user.profile_url = match profile_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let title_r = opt_str(json, keys, "title")
+    user.title = match title_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let type_r = opt_str(json, keys, "userType")
+    user.user_type = match type_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let language_r = opt_str(json, keys, "preferredLanguage")
+    user.preferred_language = match language_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let locale_r = opt_str(json, keys, "locale")
+    user.locale = match locale_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let timezone_r = opt_str(json, keys, "timezone")
+    user.timezone = match timezone_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let password_r = opt_str(json, keys, "password")
+    user.password = match password_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let active_r = json_bool_field(json, keys, "active")
+    let active_found = match active_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if !(active_found is .None) {
+        user.has_active = true
+        user.active = active_found ?? true
+    }
+    let name_r = scim_decode_name(json, keys)
+    user.name = match name_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let emails_r = scim_decode_multi(json, keys, "emails")
+    user.emails = match emails_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let phones_r = scim_decode_multi(json, keys, "phoneNumbers")
+    user.phone_numbers = match phones_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let groups_r = scim_decode_multi(json, keys, "groups")
+    user.groups = match groups_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let addresses_r = scim_decode_addresses(json, keys)
+    user.addresses = match addresses_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let meta_r = scim_decode_meta(json, keys)
+    user.meta = match meta_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    e = scim_user_error(user)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(user)
+}
+
+pub fn scim_group_decode(json: str) -> Result<ScimGroup, str> {
+    let e = json_object_error(json, 262144)
+    if !e.is_empty() { return .Err("scim: ${e}") }
+    let keys = json_keys(json)
+    let schemas_r = scim_decode_schemas(json, keys, SCIM_GROUP_SCHEMA)
+    let schemas = match schemas_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let group = ScimGroup.new("")
+    group.schemas = schemas
+    let id_r = opt_str(json, keys, "id")
+    group.id = match id_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let external_r = opt_str(json, keys, "externalId")
+    group.external_id = match external_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let display_r = req_str(json, keys, "displayName")
+    group.display_name = match display_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let members_r = json_array_items(json, keys, "members")
+    let members_found = match members_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if !(members_found is .None) {
+        let items = members_found ?? Vec.new<str>()
+        let i: u64 = 0
+        loop {
+            if i >= items.len() { break }
+            let raw = items[i]
+            e = json_object_error(raw, 16384)
+            if !e.is_empty() { return .Err("scim: members entry: ${e}") }
+            let item_keys = json_keys(raw)
+            let value_r = req_str(raw, item_keys, "value")
+            let value = match value_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let ref_r = opt_str(raw, item_keys, "$$ref")
+            let ref_url = match ref_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let member_display_r = opt_str(raw, item_keys, "display")
+            let member_display = match member_display_r {
+                .Ok(v) => v,
+                .Err(m) => return .Err(m),
+            }
+            let kind_r = opt_str(raw, item_keys, "type")
+            let kind = match kind_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+            group.members.push(ScimGroupMember {
+                value: value,
+                ref_url: ref_url,
+                display: member_display,
+                kind: kind,
+            })
+            i = i + 1
+        }
+    }
+    let meta_r = scim_decode_meta(json, keys)
+    group.meta = match meta_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    e = scim_group_error(group)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(group)
+}
+
+// ---------- ListResponse (RFC 7644 section 3.4.2) ----------
+
+// Resources travel as encoded JSON objects so one list type
+// serves users, groups, and extension resources; each entry is
+// validated as a JSON object on encode and decode.
+pub struct ScimListResponse {
+    pub total_results: i64
+    pub start_index: i64
+    pub items_per_page: i64
+    pub resources: Vec<str>
+}
+
+priv fn scim_list_error(list: ScimListResponse) -> str {
+    if list.total_results < 0 || list.total_results > 100000000 {
+        return "scim: totalResults is out of range"
+    }
+    if list.start_index < 1 { return "scim: startIndex must be at least 1" }
+    if list.items_per_page < 0 || list.items_per_page > 10000 {
+        return "scim: itemsPerPage is out of range"
+    }
+    if list.resources.len() > 1000 {
+        return "scim: list holds too many resources"
+    }
+    if list.resources.len().to_i64() > list.items_per_page
+        && list.items_per_page > 0 {
+        return "scim: resources exceed itemsPerPage"
+    }
+    if list.total_results < list.resources.len().to_i64() {
+        return "scim: totalResults is smaller than the page"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= list.resources.len() { break }
+        let e = json_object_error(list.resources[i], 262144)
+        if !e.is_empty() { return "scim: resource entry: ${e}" }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn scim_list_encode(list: ScimListResponse) -> Result<str, str> {
+    let e = scim_list_error(list)
+    if !e.is_empty() { return .Err(e) }
+    let parts = Vec.new<str>()
+    parts.push("\"schemas\":[${json_str(SCIM_LIST_SCHEMA)}]")
+    parts.push("\"totalResults\":${list.total_results}")
+    parts.push("\"startIndex\":${list.start_index}")
+    parts.push("\"itemsPerPage\":${list.items_per_page}")
+    if !list.resources.is_empty() {
+        parts.push("\"Resources\":[${std.text.join(list.resources, ",")}]")
+    }
+    .Ok("{${std.text.join(parts, ",")}}")
+}
+
+pub fn scim_list_decode(json: str) -> Result<ScimListResponse, str> {
+    let e = json_object_error(json, 1048576)
+    if !e.is_empty() { return .Err("scim: ${e}") }
+    let keys = json_keys(json)
+    let schemas_r = scim_decode_schemas(json, keys, SCIM_LIST_SCHEMA)
+    match schemas_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let total_r = json_i64_field(json, keys, "totalResults", true)
+    let total_found = match total_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let start_r = json_i64_field(json, keys, "startIndex", false)
+    let start_found = match start_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let per_page_r = json_i64_field(json, keys, "itemsPerPage", false)
+    let per_page_found = match per_page_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resources_r = json_array_items(json, keys, "Resources")
+    let resources_found = match resources_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let resources = resources_found ?? Vec.new<str>()
+    let list = ScimListResponse {
+        total_results: total_found ?? 0,
+        start_index: start_found ?? 1,
+        items_per_page: per_page_found ?? resources.len().to_i64(),
+        resources: resources,
+    }
+    e = scim_list_error(list)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(list)
+}
+
+// ---------- Error (RFC 7644 section 3.12) ----------
+
+pub struct ScimError {
+    pub status: str
+    pub scim_type: str
+    pub detail: str
+}
+
+priv fn scim_error_error(error: ScimError) -> str {
+    if error.status.len() != 3 { return "scim: error status must be three digits" }
+    let code = std.num.parse_i64(error.status) ?? 0
+    if code < 400 || code > 599 || "${code}" != error.status {
+        return "scim: error status must be an HTTP error code"
+    }
+    let known: Vec<str> = ["invalidFilter", "tooMany", "uniqueness", "mutability",
+        "invalidSyntax", "invalidPath", "noTarget", "invalidValue",
+        "invalidVers", "sensitive"]
+    if !error.scim_type.is_empty() && !known.contains(error.scim_type) {
+        return "scim: scimType is not a registered value"
+    }
+    scim_text_error(error.detail, "detail", 2048, false)
+}
+
+pub fn scim_error_encode(error: ScimError) -> Result<str, str> {
+    let e = scim_error_error(error)
+    if !e.is_empty() { return .Err(e) }
+    let parts = Vec.new<str>()
+    parts.push("\"schemas\":[${json_str(SCIM_ERROR_SCHEMA)}]")
+    scim_push_str(mut parts, "scimType", error.scim_type)
+    scim_push_str(mut parts, "detail", error.detail)
+    parts.push("\"status\":${json_str(error.status)}")
+    .Ok("{${std.text.join(parts, ",")}}")
+}
+
+pub fn scim_error_decode(json: str) -> Result<ScimError, str> {
+    let e = json_object_error(json, 65536)
+    if !e.is_empty() { return .Err("scim: ${e}") }
+    let keys = json_keys(json)
+    let schemas_r = scim_decode_schemas(json, keys, SCIM_ERROR_SCHEMA)
+    match schemas_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let status_r = req_str(json, keys, "status")
+    let status = match status_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let type_r = opt_str(json, keys, "scimType")
+    let scim_type = match type_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let detail_r = opt_str(json, keys, "detail")
+    let detail = match detail_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let error = ScimError { status: status, scim_type: scim_type, detail: detail }
+    e = scim_error_error(error)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(error)
+}
+
+// ---------- PatchOp (RFC 7644 section 3.5.2) ----------
+
+// One patch operation. `value_json` is the raw JSON value (an
+// object, array, string, number, or boolean as written); it is
+// validated as JSON and carried verbatim so extension attributes
+// patch without a schema here. `path` uses the attribute-path and
+// value-path syntax the filter parser accepts.
+pub struct ScimPatchOperation {
+    pub op: str
+    pub path: str
+    pub value_json: str
+}
+
+pub struct ScimPatch {
+    pub operations: Vec<ScimPatchOperation>
+}
+
+priv fn scim_patch_error(patch: ScimPatch) -> str {
+    if patch.operations.is_empty() {
+        return "scim: patch holds no operations"
+    }
+    if patch.operations.len() > 256 {
+        return "scim: patch holds too many operations"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= patch.operations.len() { break }
+        let operation = patch.operations[i]
+        let op = ascii_lower(operation.op)
+        if op != "add" && op != "remove" && op != "replace" {
+            return "scim: patch op must be add, remove, or replace"
+        }
+        let e = scim_text_error(operation.path, "path", 1024, op == "remove")
+        if !e.is_empty() { return e }
+        if has_control(operation.path) {
+            return "scim: patch path contains a control character"
+        }
+        if op == "remove" && !operation.value_json.is_empty() {
+            return "scim: remove operation must not carry a value"
+        }
+        if op != "remove" {
+            if operation.value_json.is_empty()
+                || operation.value_json.len() > 262144 {
+                return "scim: patch value size is out of range"
+            }
+            let doc = (try std.json.Doc.parse(operation.value_json)).ok()
+            if doc is .None { return "scim: patch value is not valid json" }
+        }
+        i = i + 1
+    }
+    ""
+}
+
+pub fn scim_patch_encode(patch: ScimPatch) -> Result<str, str> {
+    let e = scim_patch_error(patch)
+    if !e.is_empty() { return .Err(e) }
+    let items = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= patch.operations.len() { break }
+        let operation = patch.operations[i]
+        let parts = Vec.new<str>()
+        parts.push("\"op\":${json_str(ascii_lower(operation.op))}")
+        scim_push_str(mut parts, "path", operation.path)
+        if !operation.value_json.is_empty() {
+            parts.push("\"value\":${operation.value_json}")
+        }
+        items.push("{${std.text.join(parts, ",")}}")
+        i = i + 1
+    }
+    .Ok("{\"schemas\":[${json_str(SCIM_PATCH_SCHEMA)}],\"Operations\":[${std.text.join(items, ",")}]}")
+}
+
+pub fn scim_patch_decode(json: str) -> Result<ScimPatch, str> {
+    let e = json_object_error(json, 1048576)
+    if !e.is_empty() { return .Err("scim: ${e}") }
+    let keys = json_keys(json)
+    let schemas_r = scim_decode_schemas(json, keys, SCIM_PATCH_SCHEMA)
+    match schemas_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let ops_r = json_array_items(json, keys, "Operations")
+    let ops_found = match ops_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if ops_found is .None { return .Err("scim: Operations is absent") }
+    let items = ops_found ?? Vec.new<str>()
+    let operations = Vec.new<ScimPatchOperation>()
+    let i: u64 = 0
+    loop {
+        if i >= items.len() { break }
+        let raw = items[i]
+        e = json_object_error(raw, 524288)
+        if !e.is_empty() { return .Err("scim: operation entry: ${e}") }
+        let item_keys = json_keys(raw)
+        let op_r = req_str(raw, item_keys, "op")
+        let op = match op_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let path_r = opt_str(raw, item_keys, "path")
+        let path = match path_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let value_r = json_field_raw(raw, item_keys, "value")
+        let value_found = match value_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        operations.push(ScimPatchOperation {
+            op: ascii_lower(op),
+            path: path,
+            value_json: value_found ?? "",
+        })
+        i = i + 1
+    }
+    let patch = ScimPatch { operations: operations }
+    e = scim_patch_error(patch)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(patch)
+}

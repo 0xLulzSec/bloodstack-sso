@@ -1,0 +1,660 @@
+namespace bloodstack_sso
+
+const NOW: i64 = 1893456000
+
+fn ent(start: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 32 { break }
+        out.push(start + i.to_u8())
+        i = i + 1
+    }
+    out
+}
+
+fn demo_user() -> ScimUser {
+    let user = ScimUser.new("bjensen@example.com")
+    user.id = "2819c223-7f76-453a-919d-413861904646"
+    user.external_id = "701984"
+    user.display_name = "Barbara Jensen"
+    user.nick_name = "Babs"
+    user.title = "Tour Guide"
+    user.user_type = "Employee"
+    user.has_active = true
+    user.active = true
+    user.name.formatted = "Ms. Barbara J Jensen, III"
+    user.name.given_name = "Barbara"
+    user.name.family_name = "Jensen"
+    user.emails.push(ScimMultiValue.of("bjensen@example.com", "work", true))
+    user.emails.push(ScimMultiValue.of("babs@home.example.com", "home", false))
+    user.phone_numbers.push(ScimMultiValue.of("555-555-8377", "work", false))
+    let address = ScimAddress.empty()
+    address.formatted = "100 Universal City Plaza\nHollywood, CA 91608 USA"
+    address.locality = "Hollywood"
+    address.region_name = "CA"
+    address.postal_code = "91608"
+    address.country = "USA"
+    address.kind = "work"
+    address.primary = true
+    user.addresses.push(address)
+    user.meta.resource_type = "User"
+    user.meta.created = "2010-01-23T04:56:22Z"
+    user.meta.last_modified = "2011-05-13T04:42:34Z"
+    user.meta.location = "https://example.com/v2/Users/2819c223-7f76-453a-919d-413861904646"
+    user.meta.version = "W/\"f250dd84f0671c3\""
+    user
+}
+
+fn demo_group() -> ScimGroup {
+    let group = ScimGroup.new("Tour Guides")
+    group.id = "5c8ee283-08c4-47b2-b29f-0571a5a335b8"
+    group.external_id = "701985"
+    group.members.push(ScimGroupMember {
+        value: "2819c223-7f76-453a-919d-413861904646",
+        ref_url: "https://example.com/v2/Users/2819c223-7f76-453a-919d-413861904646",
+        display: "Barbara Jensen",
+        kind: "User",
+    })
+    group.meta.resource_type = "Group"
+    group.meta.created = "2010-01-23T04:56:22Z"
+    group
+}
+
+// ---------- SCIM user ----------
+
+test "scim user encode decode roundtrip" {
+    let encoded = scim_user_encode(demo_user())
+    assert encoded is .Ok(v)
+        && v.contains("\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"]")
+        && v.contains("\"userName\":\"bjensen@example.com\"")
+        && v.contains("\"active\":true")
+        && v.contains("\"primary\":true")
+        && v.contains("\"region\":\"CA\"")
+    let json = match encoded { .Ok(v) => v, .Err(_) => "" }
+    let decoded = scim_user_decode(json)
+    assert decoded is .Ok(v)
+        && v.user_name == "bjensen@example.com"
+        && v.id == "2819c223-7f76-453a-919d-413861904646"
+        && v.name.given_name == "Barbara"
+        && v.emails.len() == 2
+        && v.emails[0].primary
+        && v.emails[1].kind == "home"
+        && v.addresses.len() == 1
+        && v.addresses[0].region_name == "CA"
+        && v.has_active && v.active
+        && v.meta.version == "W/\"f250dd84f0671c3\""
+    // Re-encoding the decoded user is byte-identical.
+    let again: Result<str, str> = match decoded {
+        .Ok(v) => scim_user_encode(v),
+        .Err(m) => .Err(m),
+    }
+    assert again is .Ok(v) && v == json
+}
+
+test "scim user decode rfc7643 example shape" {
+    let json = "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"id\":\"2819c223\",\"externalId\":\"701984\",\"userName\":\"bjensen@example.com\",\"name\":{\"formatted\":\"Ms. Barbara J Jensen, III\",\"familyName\":\"Jensen\",\"givenName\":\"Barbara\"},\"displayName\":\"Barbara Jensen\",\"active\":true,\"emails\":[{\"value\":\"bjensen@example.com\",\"type\":\"work\",\"primary\":true}],\"groups\":[{\"value\":\"5c8ee283\",\"$$ref\":\"https://example.com/v2/Groups/5c8ee283\",\"display\":\"Tour Guides\"}],\"meta\":{\"resourceType\":\"User\",\"created\":\"2010-01-23T04:56:22Z\",\"location\":\"https://example.com/v2/Users/2819c223\"}}"
+    let decoded = scim_user_decode(json)
+    assert decoded is .Ok(v)
+        && v.groups.len() == 1
+        && v.groups[0].display == "Tour Guides"
+        && v.groups[0].ref_url == "https://example.com/v2/Groups/5c8ee283"
+}
+
+test "scim user password is write only in public encode" {
+    let user = demo_user()
+    user.password = "s3cret-value"
+    let full = scim_user_encode(user)
+    assert full is .Ok(v) && v.contains("\"password\":\"s3cret-value\"")
+    let public = scim_user_encode_public(user)
+    assert public is .Ok(v) && !v.contains("password")
+        && !v.contains("s3cret-value")
+}
+
+test "scim user decode refusals" {
+    // userName is required.
+    assert scim_user_decode("{\"displayName\":\"No Name\"}") is .Err(_)
+    // Wrong types are refused, never defaulted.
+    assert scim_user_decode("{\"userName\":\"a@example.com\",\"active\":\"yes\"}") is .Err(_)
+    assert scim_user_decode("{\"userName\":42}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a@example.com\",\"emails\":\"a@example.com\"}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a@example.com\",\"emails\":[{\"type\":\"work\"}]}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a@example.com\",\"name\":\"Barbara\"}") is .Err(_)
+    // Duplicate keys, trailing content, non-object roots.
+    assert scim_user_decode("{\"userName\":\"a\",\"userName\":\"b\"}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a\"} extra") is .Err(_)
+    assert scim_user_decode("[{\"userName\":\"a\"}]") is .Err(_)
+    assert scim_user_decode("") is .Err(_)
+    // Schemas must name the core user schema when present.
+    assert scim_user_decode("{\"schemas\":[\"urn:example:other\"],\"userName\":\"a\"}") is .Err(_)
+    assert scim_user_decode("{\"schemas\":[],\"userName\":\"a\"}") is .Err(_)
+    // Two primary emails, malformed email, spaced userName.
+    assert scim_user_decode("{\"userName\":\"a\",\"emails\":[{\"value\":\"a@example.com\",\"primary\":true},{\"value\":\"b@example.com\",\"primary\":true}]}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a\",\"emails\":[{\"value\":\"not-an-email\"}]}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a b\"}") is .Err(_)
+    // meta.resourceType must agree with the resource.
+    assert scim_user_decode("{\"userName\":\"a\",\"meta\":{\"resourceType\":\"Group\"}}") is .Err(_)
+    assert scim_user_decode("{\"userName\":\"a\",\"meta\":{\"created\":\"yesterday\"}}") is .Err(_)
+}
+
+test "scim user encode refusals" {
+    let no_name = ScimUser.new("")
+    assert scim_user_encode(no_name) is .Err(_)
+    let bad_profile = demo_user()
+    bad_profile.profile_url = "http://example.com/profile"
+    assert scim_user_encode(bad_profile) is .Err(_)
+    let two_primary = demo_user()
+    two_primary.emails[1].primary = true
+    assert scim_user_encode(two_primary) is .Err(_)
+}
+
+// ---------- SCIM group ----------
+
+test "scim group encode decode roundtrip" {
+    let encoded = scim_group_encode(demo_group())
+    assert encoded is .Ok(v)
+        && v.contains("\"displayName\":\"Tour Guides\"")
+        && v.contains("\"$$ref\":\"https://example.com/v2/Users/")
+        && v.contains("\"type\":\"User\"")
+    let json = match encoded { .Ok(v) => v, .Err(_) => "" }
+    let decoded = scim_group_decode(json)
+    assert decoded is .Ok(v)
+        && v.display_name == "Tour Guides"
+        && v.members.len() == 1
+        && v.members[0].value == "2819c223-7f76-453a-919d-413861904646"
+        && v.meta.resource_type == "Group"
+    let again: Result<str, str> = match decoded {
+        .Ok(v) => scim_group_encode(v),
+        .Err(m) => .Err(m),
+    }
+    assert again is .Ok(v) && v == json
+}
+
+test "scim group refusals" {
+    assert scim_group_decode("{\"members\":[]}") is .Err(_)
+    assert scim_group_decode("{\"displayName\":\"G\",\"members\":[{\"display\":\"No Value\"}]}") is .Err(_)
+    assert scim_group_decode("{\"displayName\":\"G\",\"members\":[{\"value\":\"1\",\"type\":\"Robot\"}]}") is .Err(_)
+    assert scim_group_decode("{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"displayName\":\"G\"}") is .Err(_)
+    let empty = ScimGroup.new("")
+    assert scim_group_encode(empty) is .Err(_)
+}
+
+// ---------- SCIM messages ----------
+
+test "scim list response roundtrip" {
+    let user_json = match scim_user_encode_public(demo_user()) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let list = ScimListResponse {
+        total_results: 2,
+        start_index: 1,
+        items_per_page: 1,
+        resources: [user_json.clone()],
+    }
+    let encoded = scim_list_encode(list)
+    assert encoded is .Ok(v)
+        && v.contains("\"totalResults\":2")
+        && v.contains("\"Resources\":[{")
+    let json = match encoded { .Ok(v) => v, .Err(_) => "" }
+    let decoded = scim_list_decode(json)
+    assert decoded is .Ok(v)
+        && v.total_results == 2
+        && v.start_index == 1
+        && v.resources.len() == 1
+    // The carried resource decodes as a user.
+    let resource = match decoded {
+        .Ok(v) => v.resources[0].clone(),
+        .Err(_) => "",
+    }
+    assert scim_user_decode(resource) is .Ok(v)
+        && v.user_name == "bjensen@example.com"
+    // Pagination shape refusals.
+    let bad_page = ScimListResponse {
+        total_results: 1, start_index: 0, items_per_page: 1,
+        resources: [user_json.clone()],
+    }
+    assert scim_list_encode(bad_page) is .Err(_)
+    assert scim_list_decode("{\"totalResults\":\"2\"}") is .Err(_)
+    assert scim_list_decode("{\"startIndex\":1}") is .Err(_)
+    assert scim_list_decode("{\"totalResults\":1,\"Resources\":[42]}") is .Err(_)
+}
+
+test "scim error roundtrip" {
+    let error = ScimError {
+        status: "409",
+        scim_type: "uniqueness",
+        detail: "userName bjensen@example.com already exists",
+    }
+    let encoded = scim_error_encode(error)
+    assert encoded is .Ok(v)
+        && v.contains("\"scimType\":\"uniqueness\"")
+        && v.contains("\"status\":\"409\"")
+    let json = match encoded { .Ok(v) => v, .Err(_) => "" }
+    assert scim_error_decode(json) is .Ok(v)
+        && v.status == "409" && v.scim_type == "uniqueness"
+    assert scim_error_decode("{\"status\":\"200\"}") is .Err(_)
+    assert scim_error_decode("{\"status\":409}") is .Err(_)
+    assert scim_error_decode("{\"status\":\"400\",\"scimType\":\"madeUp\"}") is .Err(_)
+}
+
+test "scim patch op roundtrip" {
+    let patch = ScimPatch {
+        operations: [
+            ScimPatchOperation {
+                op: "add",
+                path: "members",
+                value_json: "[{\"value\":\"2819c223\"}]",
+            },
+            ScimPatchOperation {
+                op: "replace",
+                path: "active",
+                value_json: "false",
+            },
+            ScimPatchOperation {
+                op: "remove",
+                path: "emails[type eq \"home\"]",
+                value_json: "",
+            },
+        ],
+    }
+    let encoded = scim_patch_encode(patch)
+    assert encoded is .Ok(v)
+        && v.contains("\"Operations\":[")
+        && v.contains("\"op\":\"remove\"")
+    let json = match encoded { .Ok(v) => v, .Err(_) => "" }
+    let decoded = scim_patch_decode(json)
+    assert decoded is .Ok(v)
+        && v.operations.len() == 3
+        && v.operations[0].op == "add"
+        && v.operations[1].value_json == "false"
+        && v.operations[2].path == "emails[type eq \"home\"]"
+    // Case-insensitive op names normalize on decode.
+    assert scim_patch_decode("{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":[{\"op\":\"Replace\",\"path\":\"active\",\"value\":true}]}")
+        is .Ok(v) && v.operations[0].op == "replace"
+    assert scim_patch_decode("{\"Operations\":[]}") is .Err(_)
+    assert scim_patch_decode("{\"Operations\":[{\"op\":\"delete\",\"path\":\"active\"}]}") is .Err(_)
+    assert scim_patch_decode("{\"Operations\":[{\"op\":\"remove\"}]}") is .Err(_)
+    assert scim_patch_decode("{\"Operations\":[{\"op\":\"remove\",\"path\":\"active\",\"value\":true}]}") is .Err(_)
+    assert scim_patch_decode("{\"Operations\":[{\"op\":\"add\",\"path\":\"active\"}]}") is .Err(_)
+}
+
+// ---------- SCIM filter parser ----------
+
+fn filter_ok(text: str) -> ScimFilter {
+    match scim_filter_parse(text) {
+        .Ok(v) => v,
+        .Err(_) => ScimFilter { nodes: Vec.new<ScimFilterNode>(), root: 0 },
+    }
+}
+
+test "scim filter parse and canonical form" {
+    let cases: Vec<str> = [
+        "userName eq \"bjensen\"",
+        "name.familyName co \"O'Malley\"",
+        "userName sw \"J\"",
+        "urn:ietf:params:scim:schemas:core:2.0:User:userName sw \"J\"",
+        "title pr",
+        "meta.lastModified gt \"2011-05-13T04:42:34Z\"",
+        "active eq true",
+        "externalId eq null",
+        "emails[type eq \"work\" and value co \"@example.com\"]",
+        "emails[type eq \"work\"].value",
+        "userType eq \"Employee\" and (emails co \"example.com\" or emails.value co \"example.org\")",
+        "userType eq \"Employee\" and not (emails co \"example.com\")",
+        "not (active eq false)",
+    ]
+    let i: u64 = 0
+    loop {
+        if i >= cases.len() { break }
+        let parsed = scim_filter_parse(cases[i])
+        assert parsed is .Ok(_)
+        let canonical = scim_filter_to_string(filter_ok(cases[i]))
+        // Canonical form re-parses to itself.
+        assert scim_filter_parse(canonical) is .Ok(_)
+        assert scim_filter_to_string(filter_ok(canonical)) == canonical
+        i = i + 1
+    }
+    assert scim_filter_to_string(filter_ok("userName eq \"bjensen\""))
+        == "userName eq \"bjensen\""
+    assert scim_filter_to_string(filter_ok("title pr")) == "title pr"
+    // and binds tighter than or.
+    let precedence = filter_ok("a eq \"1\" or b eq \"2\" and c eq \"3\"")
+    assert precedence.nodes[precedence.root].kind == "or"
+    let right = precedence.nodes[precedence.root].right
+    assert precedence.nodes[right.to_u64()].kind == "and"
+}
+
+test "scim filter parse refusals" {
+    assert scim_filter_parse("") is .Err(_)
+    assert scim_filter_parse("userName") is .Err(_)
+    assert scim_filter_parse("userName eq") is .Err(_)
+    assert scim_filter_parse("userName xx \"a\"") is .Err(_)
+    assert scim_filter_parse("userName eq \"a\" trailing") is .Err(_)
+    assert scim_filter_parse("(userName eq \"a\"") is .Err(_)
+    assert scim_filter_parse("userName eq \"unterminated") is .Err(_)
+    assert scim_filter_parse("emails[type eq \"work\"") is .Err(_)
+    assert scim_filter_parse("emails[]") is .Err(_)
+    assert scim_filter_parse("active co true") is .Err(_)
+    assert scim_filter_parse("not active eq true") is .Err(_)
+    assert scim_filter_parse("userName eq \"a\" and") is .Err(_)
+    assert scim_filter_parse("1user eq \"a\"") is .Err(_)
+    assert scim_filter_parse("name.familyName.middle eq \"a\"") is .Err(_)
+    assert scim_filter_parse("userName eq 01") is .Err(_)
+    assert scim_filter_parse("userName eq \"bad\\qescape\"") is .Err(_)
+}
+
+test "scim filter evaluation over user" {
+    let user = demo_user()
+    assert scim_filter_matches_user(filter_ok("userName eq \"BJENSEN@EXAMPLE.COM\""), user)
+    assert scim_filter_matches_user(filter_ok("userName sw \"bjensen\""), user)
+    assert scim_filter_matches_user(filter_ok("name.familyName eq \"jensen\""), user)
+    assert scim_filter_matches_user(filter_ok("title pr"), user)
+    assert !scim_filter_matches_user(filter_ok("nickName pr and title eq \"Manager\""), user)
+    assert scim_filter_matches_user(filter_ok("active eq true"), user)
+    assert !scim_filter_matches_user(filter_ok("active eq false"), user)
+    assert scim_filter_matches_user(filter_ok("emails[type eq \"work\" and value co \"@example.com\"]"), user)
+    assert !scim_filter_matches_user(filter_ok("emails[type eq \"work\" and value co \"@home.example.com\"]"), user)
+    assert scim_filter_matches_user(filter_ok("emails[type eq \"home\"].value"), user)
+    assert !scim_filter_matches_user(filter_ok("emails[type eq \"other\"].value"), user)
+    assert scim_filter_matches_user(filter_ok("emails.value ew \"home.example.com\""), user)
+    assert scim_filter_matches_user(filter_ok("userType ne \"Contractor\""), user)
+    assert !scim_filter_matches_user(filter_ok("emails.value ne \"bjensen@example.com\""), user)
+    assert scim_filter_matches_user(filter_ok("profileUrl eq null"), user)
+    assert !scim_filter_matches_user(filter_ok("userName eq null"), user)
+    assert scim_filter_matches_user(filter_ok("meta.created lt \"2011-01-01T00:00:00Z\""), user)
+    assert scim_filter_matches_user(
+        filter_ok("urn:ietf:params:scim:schemas:core:2.0:User:userName eq \"bjensen@example.com\""),
+        user)
+    assert scim_filter_matches_user(
+        filter_ok("not (userType eq \"Contractor\") and (title co \"guide\" or title co \"manager\")"),
+        user)
+    assert scim_filter_matches_user(filter_ok("addresses[locality eq \"Hollywood\" and primary eq true]"), user)
+}
+
+test "scim filter evaluation over group" {
+    let group = demo_group()
+    assert scim_filter_matches_group(filter_ok("displayName co \"guides\""), group)
+    assert scim_filter_matches_group(filter_ok("members[value eq \"2819c223-7f76-453a-919d-413861904646\"]"), group)
+    assert !scim_filter_matches_group(filter_ok("members[value eq \"someone-else\"]"), group)
+    assert scim_filter_matches_group(filter_ok("externalId pr and meta.resourceType eq \"Group\""), group)
+}
+
+// ---------- SAML ----------
+
+fn saml_sp() -> SamlSpConfig {
+    SamlSpConfig {
+        entity_id: "https://app.example.com/saml",
+        acs_url: "https://app.example.com/saml/acs",
+        name_id_format: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
+    }
+}
+
+fn saml_idp() -> SamlIdpConfig {
+    SamlIdpConfig {
+        entity_id: "https://idp.example.com/entity",
+        sso_url: "https://idp.example.com/sso",
+    }
+}
+
+fn saml_pending() -> SamlPendingRequest {
+    SamlPendingRequest {
+        request_id: "_req12345678",
+        relay_state: "relay-1",
+        expires_at: NOW + 600,
+    }
+}
+
+fn saml_signature_xml(scope_id: str, signature_method: str, reference_uri: str) -> str {
+    "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"${signature_method}\"/><ds:Reference URI=\"${reference_uri}\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>aGVsbG8td29ybGQ=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>c2lnbmF0dXJlLXZhbHVl</ds:SignatureValue></ds:Signature>"
+}
+
+fn saml_response_xml(signature: str, issuer: str, destination: str, in_response_to: str, audience: str, recipient: str, status: str, conditions_noa: str) -> str {
+    "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"${destination}\" InResponseTo=\"${in_response_to}\"><saml:Issuer>${issuer}</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"${status}\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>${issuer}</saml:Issuer>${signature}<saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"${recipient}\" InResponseTo=\"${in_response_to}\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2029-12-31T23:55:00Z\" NotOnOrAfter=\"${conditions_noa}\"><saml:AudienceRestriction><saml:Audience>${audience}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+}
+
+fn saml_good_signature() -> str {
+    saml_signature_xml(
+        "_assert1",
+        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+        "#_assert1")
+}
+
+fn saml_good_xml() -> str {
+    saml_response_xml(
+        saml_good_signature(),
+        "https://idp.example.com/entity",
+        "https://app.example.com/saml/acs",
+        "_req12345678",
+        "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z")
+}
+
+fn saml_xml_with_signature(signature: str) -> str {
+    saml_response_xml(
+        signature,
+        "https://idp.example.com/entity",
+        "https://app.example.com/saml/acs",
+        "_req12345678",
+        "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z")
+}
+
+test "iso8601 and base64" {
+    assert iso8601_utc_format(NOW) is .Ok(v) && v == "2030-01-01T00:00:00Z"
+    assert iso8601_parse("2030-01-01T00:00:00Z") is .Ok(v) && v == NOW
+    assert iso8601_parse("2030-01-01T07:00:00+07:00") is .Ok(v) && v == NOW
+    assert iso8601_parse("2029-02-29T00:00:00Z") is .Err(_)
+    assert b64_encode(bytes_of("hello?")) == "aGVsbG8/"
+    assert b64_decode("aGVsbG8/") is .Ok(v) && v.len() == 6
+    assert b64_decode("aGk") is .Err(_)
+    assert b64_decode("aGl=") is .Err(_)
+}
+
+test "saml authn request generation" {
+    let r = saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+        NOW, 600, "relay-1", false, false)
+    assert r is .Ok(v) && v.id.starts_with("_") && v.expires_at == NOW + 600
+        && v.xml.contains("AssertionConsumerServiceURL=\"https://app.example.com/saml/acs\"")
+        && v.xml.contains("<saml:Issuer>https://app.example.com/saml</saml:Issuer>")
+        && v.xml.contains("IssueInstant=\"2030-01-01T00:00:00Z\"")
+        && v.xml.contains("ProtocolBinding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\"")
+        && v.post_form_html.contains("name=\"SAMLRequest\"")
+        && v.post_form_html.contains("name=\"RelayState\" value=\"relay-1\"")
+    let req = match r { .Ok(v) => v, .Err(_) => SamlAuthnRequest {
+        id: "", xml: "", post_form_html: "", relay_state: "", expires_at: 0 } }
+    let pending = saml_pending_from_request(req)
+    assert pending.request_id == req.id && pending.relay_state == "relay-1"
+    assert xml_parse_document(req.xml) is .Ok(v) && v.local_name == "AuthnRequest"
+    // ForceAuthn and IsPassive land on the request element.
+    let forced = saml_authn_request_xml(saml_sp(), saml_idp(), "_req12345678", NOW, true, true)
+    assert forced is .Ok(v)
+        && v.contains("ForceAuthn=\"true\"")
+        && v.contains("IsPassive=\"true\"")
+    // Refusals: weak entropy, bad request id, http endpoints,
+    // oversized RelayState.
+    assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11).slice(0, 8),
+        NOW, 600, "relay-1", false, false) is .Err(_)
+    assert saml_authn_request_xml(saml_sp(), saml_idp(), "9bad", NOW, false, false) is .Err(_)
+    let http_idp = SamlIdpConfig {
+        entity_id: "https://idp.example.com/entity",
+        sso_url: "http://idp.example.com/sso",
+    }
+    assert saml_begin_authn_request(saml_sp(), http_idp, ent(11),
+        NOW, 600, "relay-1", false, false) is .Err(_)
+    assert saml_begin_authn_request(saml_sp(), saml_idp(), ent(11),
+        NOW, 600, "relay state that is far too long for the bindings limit of eighty bytes in total, surely..",
+        false, false) is .Err(_)
+}
+
+test "saml response structural parse with signature shape" {
+    let r = parse_saml_response_unverified(saml_good_xml())
+    assert r is .Ok(v) && v.name_id == "user@example.com"
+        && v.issuer == "https://idp.example.com/entity"
+        && v.session_index == "sess-1"
+        && v.audiences.len() == 1
+        && v.attributes.len() == 2
+        && v.attributes[1].values.len() == 2
+        && v.assertion_signature_present
+        && !v.response_signature_present
+        && v.signatures.len() == 1
+        && v.signatures[0].scope == "assertion"
+        && v.signatures[0].reference_uri == "#_assert1"
+        && v.signatures[0].digest_value_present
+        && v.signatures[0].signature_value_present
+        && v.signatures[0].transforms.len() == 2
+        && v.conditions_not_on_or_after == NOW + 600
+    let parsed = match r {
+        .Ok(v) => v,
+        .Err(_) => SamlResponse {
+                id: "", issue_instant: 0, destination: "",
+                in_response_to: "", issuer: "", status_code: "",
+                sub_status_code: "", assertion_id: "",
+                assertion_issuer: "", name_id: "", name_id_format: "",
+                session_index: "", authn_instant: 0,
+                authn_context_class_ref: "", conditions_not_before: 0,
+                conditions_not_on_or_after: 0, audiences: Vec.new<str>(),
+                recipient: "", subject_not_before: 0,
+                subject_not_on_or_after: 0, subject_in_response_to: "",
+                attributes: Vec.new<SamlAttribute>(),
+                response_signature_present: false,
+                assertion_signature_present: false,
+                signatures: Vec.new<SamlSignatureInfo>(),
+            },
+    }
+    assert saml_signature_presence(parsed) is .Ok(v) && v == "assertion"
+    let post = parse_saml_response_post_unverified(b64_encode(bytes_of(saml_good_xml())))
+    assert post is .Ok(v) && v.name_id == "user@example.com"
+    assert parse_saml_response_post_unverified("not base64!") is .Err(_)
+}
+
+test "saml signature presence refusals" {
+    // No signature at all.
+    let unsigned = saml_xml_with_signature("")
+    let parsed = parse_saml_response_unverified(unsigned)
+    assert parsed is .Ok(v) && v.signatures.is_empty()
+    assert verify_saml_response(unsigned, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("no signature")
+    // SHA-1 signature method is refused by the presence policy.
+    let sha1 = saml_xml_with_signature(saml_signature_xml(
+        "_assert1",
+        "http://www.w3.org/2000/09/xmldsig#rsa-sha1",
+        "#_assert1"))
+    assert verify_saml_response(sha1, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("signature method is refused")
+    // HMAC signature method is refused.
+    let hmac = saml_xml_with_signature(saml_signature_xml(
+        "_assert1",
+        "http://www.w3.org/2000/09/xmldsig#hmac-sha1",
+        "#_assert1"))
+    assert verify_saml_response(hmac, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(_)
+    // Reference naming a different element is refused
+    // (signature-wrapping shape).
+    let wrapped = saml_xml_with_signature(saml_signature_xml(
+        "_assert1",
+        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+        "#_resp1"))
+    assert verify_saml_response(wrapped, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("Reference does not name")
+    // Structurally incomplete signature: refused at parse time.
+    let hollow = saml_xml_with_signature(
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo/></ds:Signature>")
+    assert parse_saml_response_unverified(hollow) is .Err(_)
+    // Non-base64 SignatureValue fails the presence policy.
+    let garbage = saml_xml_with_signature(
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>aGVsbG8=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>not!base64</ds:SignatureValue></ds:Signature>")
+    assert verify_saml_response(garbage, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m)
+        && m.contains("SignatureValue")
+}
+
+test "saml verify fails closed" {
+    // Structurally perfect, signature present and well shaped:
+    // still refused, because XML Signature verification is not
+    // implemented in this stage.
+    let r = verify_saml_response(saml_good_xml(), saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60)
+    assert r is .Err(m)
+        && m.contains("XML Signature verification is not implemented")
+}
+
+test "saml profile checks" {
+    let wrong_issuer = saml_response_xml(
+        saml_good_signature(),
+        "https://evil.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z")
+    assert verify_saml_response(wrong_issuer, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("issuer")
+    let wrong_audience = saml_response_xml(
+        saml_good_signature(),
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://other.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z")
+    assert verify_saml_response(wrong_audience, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("audience")
+    let wrong_recipient = saml_response_xml(
+        saml_good_signature(),
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://app.example.com/saml",
+        "https://evil.example.com/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z")
+    assert verify_saml_response(wrong_recipient, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("Recipient")
+    let wrong_in_response = saml_response_xml(
+        saml_good_signature(),
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_other99999", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2030-01-01T00:10:00Z")
+    assert verify_saml_response(wrong_in_response, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("InResponseTo")
+    let expired = saml_response_xml(
+        saml_good_signature(),
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Success",
+        "2029-12-31T23:59:00Z")
+    assert verify_saml_response(expired, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 0) is .Err(_)
+    let failure_status = saml_response_xml(
+        saml_good_signature(),
+        "https://idp.example.com/entity", "https://app.example.com/saml/acs",
+        "_req12345678", "https://app.example.com/saml",
+        "https://app.example.com/saml/acs",
+        "urn:oasis:names:tc:SAML:2.0:status:Responder",
+        "2030-01-01T00:10:00Z")
+    assert verify_saml_response(failure_status, saml_sp(), saml_idp(),
+        saml_pending(), NOW + 60, 60) is .Err(m) && m.contains("not Success")
+    // Expired pending request.
+    assert verify_saml_response(saml_good_xml(), saml_sp(), saml_idp(),
+        saml_pending(), NOW + 3600, 60) is .Err(m) && m.contains("expired")
+}
+
+test "xml parser strictness" {
+    assert xml_parse_document("<a x=\"1\" x=\"2\"/>") is .Err(_)
+    assert xml_parse_document("<a></b>") is .Err(_)
+    assert xml_parse_document("<!DOCTYPE a><a/>") is .Err(_)
+    assert xml_parse_document("<a>&xxe;</a>") is .Err(_)
+    assert xml_parse_document("<a><!-- c --></a>") is .Err(_)
+    assert xml_parse_document("<a/><b/>") is .Err(_)
+    let r = xml_parse_document("<?xml version=\"1.0\"?><a x=\"&quot;q&quot;\">t &amp; &#65;&#x42;</a>")
+    assert r is .Ok(v) && v.text == "t & AB"
+        && (xml_attr(v, "x") ?? "") == "\"q\""
+    assert xml_escape("<a href=\"x\">&'</a>")
+        == "&lt;a href=&quot;x&quot;&gt;&amp;&apos;&lt;/a&gt;"
+}
