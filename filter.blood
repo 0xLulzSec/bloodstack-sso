@@ -857,3 +857,20 @@ pub fn scim_filter_matches_user(filter: ScimFilter, user: ScimUser) -> bool {
 pub fn scim_filter_matches_group(filter: ScimFilter, group: ScimGroup) -> bool {
     filter_eval_node(filter, filter.root.to_i64(), scim_group_document(group))
 }
+
+// Tenant-scoped evaluation: an unscoped resource or a resource
+// from another tenant never matches, so a filter such as
+// userName eq "victim" cannot enumerate across tenants. The
+// plain matches_* functions remain for single-tenant callers who
+// have already scoped the resource set.
+pub fn scim_filter_matches_user_in_tenant(filter: ScimFilter, user: ScimUser, tenant_id: str) -> bool {
+    if !tenant_id_error(tenant_id).is_empty() { return false }
+    if user.tenant_id != tenant_id { return false }
+    scim_filter_matches_user(filter, user)
+}
+
+pub fn scim_filter_matches_group_in_tenant(filter: ScimFilter, group: ScimGroup, tenant_id: str) -> bool {
+    if !tenant_id_error(tenant_id).is_empty() { return false }
+    if group.tenant_id != tenant_id { return false }
+    scim_filter_matches_group(filter, group)
+}

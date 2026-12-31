@@ -376,3 +376,247 @@ priv fn ascii_lower(s: str) -> str {
 priv fn eq_ignore_case(a: str, b: str) -> bool {
     ascii_lower(a) == ascii_lower(b)
 }
+
+// ---------- tenant scope, constant-time compare, safe refs ----------
+
+// Tenant ids are server-side scope assigned from the authenticated
+// context, never taken from a client payload. Empty is refused
+// wherever tenant isolation is required.
+pub fn tenant_id_error(tenant_id: str) -> str {
+    if tenant_id.is_empty() || tenant_id.len() > 128 {
+        return "tenant id length is out of range"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= tenant_id.len() { break }
+        let b = tenant_id.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if !ok { return "tenant id contains a refused character" }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn ct_eq_str(a: str, b: str) -> bool {
+    let diff = (a.len() ^ b.len()).to_i64()
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let av: i64 = if i < a.len() { a.byte(i).to_i64() } else { 0 }
+        let bv: i64 = if i < b.len() { b.byte(i).to_i64() } else { 0 }
+        diff = diff | (av ^ bv)
+        i = i + 1
+    }
+    diff == 0
+}
+
+// A $ref / meta.location may be an absolute secure URL or a
+// same-origin absolute path. Protocol-relative //host, backslash,
+// scheme-relative, and bare relative references are refused so a
+// caller following the reference cannot be sent off-origin.
+priv fn safe_ref_url_error(url: str, field: str) -> str {
+    if url.is_empty() { return "" }
+    if url.len() > 2048 { return "scim: ${field} is too long" }
+    if has_space_or_control(url) || url.contains("\\") || url.contains("#") {
+        return "scim: ${field} is not a safe reference"
+    }
+    if url.starts_with("/") {
+        if url.starts_with("//") {
+            return "scim: ${field} must not be protocol-relative"
+        }
+        return ""
+    }
+    if !url_is_secure(url) {
+        return "scim: ${field} is not a secure url"
+    }
+    ""
+}
+
+// ---------- recursive JSON duplicate-key scan ----------
+// std.json.Doc accepts duplicate keys; json_object_error checks
+// only the top level. This scanner rejects duplicates at every
+// object level (keys compared after escape decoding) and caps
+// nesting, for values carried verbatim such as PatchOp values.
+
+priv struct JsonScan {
+    input: str
+    pos: u64
+}
+
+priv fn JsonScan.skip_ws(mut s: JsonScan) {
+    loop {
+        if s.pos >= s.input.len() { break }
+        let b = s.input.byte(s.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 { s.pos = s.pos + 1 }
+        else { break }
+    }
+}
+
+priv fn JsonScan.scan_string(mut s: JsonScan) -> Result<str, str> {
+    if s.pos >= s.input.len() || s.input.byte(s.pos) != 34 {
+        return .Err("json string expected")
+    }
+    s.pos = s.pos + 1
+    let out = Vec.new<u8>()
+    loop {
+        if s.pos >= s.input.len() { return .Err("json string is not closed") }
+        let b = s.input.byte(s.pos)
+        if b == 34 {
+            s.pos = s.pos + 1
+            break
+        }
+        if b < 32 { return .Err("json string holds a control character") }
+        if b != 92 {
+            out.push(b)
+            s.pos = s.pos + 1
+            continue
+        }
+        if s.pos + 1 >= s.input.len() { return .Err("json escape is truncated") }
+        let esc = s.input.byte(s.pos + 1)
+        if esc == 34 { out.push(34) }
+        else if esc == 92 { out.push(92) }
+        else if esc == 47 { out.push(47) }
+        else if esc == 98 { out.push(8) }
+        else if esc == 102 { out.push(12) }
+        else if esc == 110 { out.push(10) }
+        else if esc == 114 { out.push(13) }
+        else if esc == 116 { out.push(9) }
+        else if esc == 117 {
+            if s.pos + 5 >= s.input.len() {
+                return .Err("json unicode escape is truncated")
+            }
+            let cp: i64 = 0
+            let j: u64 = 0
+            loop {
+                if j >= 4 { break }
+                let hv = hex_val(s.input.byte(s.pos + 2 + j))
+                if hv < 0 { return .Err("json unicode escape is malformed") }
+                cp = cp * 16 + hv
+                j = j + 1
+            }
+            s.pos = s.pos + 4
+            // Lone surrogates cannot equal a literal key byte
+            // sequence; encode them as U+FFFD for comparison.
+            let effective = if cp >= 55296 && cp <= 57343 { 65533 } else { cp }
+            if effective == 0 {
+                out.push(0)
+            } else {
+                let pushed = utf8_push(mut out, effective)
+                match pushed {
+                    .Ok(_) => {},
+                    .Err(m) => return .Err(m),
+                }
+            }
+        } else {
+            return .Err("json escape is refused")
+        }
+        s.pos = s.pos + 2
+    }
+    str_of_bytes(out)
+}
+
+priv fn JsonScan.scan_value(mut s: JsonScan, depth: u64) -> Result<(), str> {
+    if depth > 32 { return .Err("json nesting is too deep") }
+    s.skip_ws()
+    if s.pos >= s.input.len() { return .Err("json value is absent") }
+    let b = s.input.byte(s.pos)
+    if b == 123 {
+        s.pos = s.pos + 1
+        s.skip_ws()
+        let keys = Vec.new<str>()
+        if s.pos < s.input.len() && s.input.byte(s.pos) == 125 {
+            s.pos = s.pos + 1
+            return .Ok(())
+        }
+        loop {
+            s.skip_ws()
+            let key_r = s.scan_string()
+            let key = match key_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if keys.contains(key) {
+                return .Err("json has a duplicate key")
+            }
+            keys.push(key)
+            if keys.len() > 512 { return .Err("json object holds too many keys") }
+            s.skip_ws()
+            if s.pos >= s.input.len() || s.input.byte(s.pos) != 58 {
+                return .Err("json object entry is malformed")
+            }
+            s.pos = s.pos + 1
+            let v_r = s.scan_value(depth + 1)
+            match v_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
+            s.skip_ws()
+            if s.pos < s.input.len() && s.input.byte(s.pos) == 44 {
+                s.pos = s.pos + 1
+                continue
+            }
+            if s.pos < s.input.len() && s.input.byte(s.pos) == 125 {
+                s.pos = s.pos + 1
+                break
+            }
+            return .Err("json object is malformed")
+        }
+        return .Ok(())
+    }
+    if b == 91 {
+        s.pos = s.pos + 1
+        s.skip_ws()
+        if s.pos < s.input.len() && s.input.byte(s.pos) == 93 {
+            s.pos = s.pos + 1
+            return .Ok(())
+        }
+        let count: u64 = 0
+        loop {
+            let v_r = s.scan_value(depth + 1)
+            match v_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
+            count = count + 1
+            if count > 4096 { return .Err("json array holds too many values") }
+            s.skip_ws()
+            if s.pos < s.input.len() && s.input.byte(s.pos) == 44 {
+                s.pos = s.pos + 1
+                continue
+            }
+            if s.pos < s.input.len() && s.input.byte(s.pos) == 93 {
+                s.pos = s.pos + 1
+                break
+            }
+            return .Err("json array is malformed")
+        }
+        return .Ok(())
+    }
+    if b == 34 {
+        let str_r = s.scan_string()
+        match str_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
+        return .Ok(())
+    }
+    // Number, true, false, null: consume to the next delimiter;
+    // std.json.Doc has already validated the token shape.
+    let start = s.pos
+    loop {
+        if s.pos >= s.input.len() { break }
+        let c = s.input.byte(s.pos)
+        if c == 44 || c == 125 || c == 93 || c == 32 || c == 9
+            || c == 10 || c == 13 {
+            break
+        }
+        s.pos = s.pos + 1
+    }
+    if s.pos == start { return .Err("json value is malformed") }
+    .Ok(())
+}
+
+priv fn json_duplicate_key_error(json: str) -> str {
+    let scan = JsonScan { input: json.clone(), pos: 0 }
+    let r = scan.scan_value(0)
+    match r {
+        .Ok(_) => {
+            scan.skip_ws()
+            if scan.pos != scan.input.len() {
+                return "json has trailing content"
+            }
+            ""
+        },
+        .Err(m) => m,
+    }
+}

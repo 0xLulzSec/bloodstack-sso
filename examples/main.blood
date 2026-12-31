@@ -13,6 +13,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
     user.display_name = "Barbara Jensen"
     user.has_active = true
     user.active = true
+    user.tenant_id = "tenant-a"
     user.password = "example-password-change-me"
     user.name.given_name = "Barbara"
     user.name.family_name = "Jensen"
@@ -50,6 +51,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
 
     // 3. A group with the user as a member, in a ListResponse.
     let group = ScimGroup.new("Tour Guides")
+    group.tenant_id = "tenant-a"
     group.id = "5c8ee283-08c4-47b2-b29f-0571a5a335b8"
     group.members.push(ScimGroupMember {
         value: user.id.clone(),
@@ -83,6 +85,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
     //    server-side bound to the browser session and serve the
     //    POST form; match the response against it exactly once.
     let sp = SamlSpConfig {
+        tenant_id: "tenant-a",
         entity_id: "https://app.example.com/saml",
         acs_url: "https://app.example.com/saml/acs",
         name_id_format: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",

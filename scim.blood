@@ -92,6 +92,11 @@ pub fn ScimMeta.empty() -> ScimMeta {
 }
 
 pub struct ScimUser {
+    // Server-side tenant scope, stamped by the caller from the
+    // authenticated context. Never decoded from or encoded to a
+    // client payload; empty means unscoped and tenant-scoped
+    // helpers refuse it.
+    pub tenant_id: str
     pub schemas: Vec<str>
     pub id: str
     pub external_id: str
@@ -117,6 +122,7 @@ pub struct ScimUser {
 
 pub fn ScimUser.new(user_name: str) -> ScimUser {
     ScimUser {
+        tenant_id: "",
         schemas: [SCIM_USER_SCHEMA],
         id: "", external_id: "", user_name: user_name.clone(),
         display_name: "", nick_name: "", profile_url: "", title: "",
@@ -139,6 +145,7 @@ pub struct ScimGroupMember {
 }
 
 pub struct ScimGroup {
+    pub tenant_id: str
     pub schemas: Vec<str>
     pub id: str
     pub external_id: str
@@ -149,6 +156,7 @@ pub struct ScimGroup {
 
 pub fn ScimGroup.new(display_name: str) -> ScimGroup {
     ScimGroup {
+        tenant_id: "",
         schemas: [SCIM_GROUP_SCHEMA],
         id: "", external_id: "", display_name: display_name.clone(),
         members: Vec.new<ScimGroupMember>(),
@@ -210,10 +218,8 @@ priv fn scim_meta_error(meta: ScimMeta, resource_type: str) -> str {
     }
     e = scim_text_error(meta.location, "meta.location", 2048, false)
     if !e.is_empty() { return e }
-    if !meta.location.is_empty() && meta.location.contains("://")
-        && !url_is_secure(meta.location) {
-        return "scim: meta.location is not a secure url"
-    }
+    e = safe_ref_url_error(meta.location, "meta.location")
+    if !e.is_empty() { return e }
     scim_text_error(meta.version, "meta.version", 256, false)
 }
 
@@ -241,6 +247,8 @@ priv fn scim_multi_error(values: Vec<ScimMultiValue>, field: str, email: bool) -
         if !e.is_empty() { return e }
         e = scim_text_error(v.ref_url, "${field}.$$ref", 2048, false)
         if !e.is_empty() { return e }
+        e = safe_ref_url_error(v.ref_url, "${field}.$$ref")
+        if !e.is_empty() { return e }
         if v.primary { primaries = primaries + 1 }
         i = i + 1
     }
@@ -249,6 +257,10 @@ priv fn scim_multi_error(values: Vec<ScimMultiValue>, field: str, email: bool) -
 }
 
 priv fn scim_user_error(user: ScimUser) -> str {
+    if !user.tenant_id.is_empty() {
+        let te = tenant_id_error(user.tenant_id)
+        if !te.is_empty() { return "scim: ${te}" }
+    }
     let e = scim_schemas_error(user.schemas, SCIM_USER_SCHEMA)
     if !e.is_empty() { return e }
     e = scim_text_error(user.user_name, "userName", 256, true)
@@ -327,6 +339,10 @@ priv fn scim_user_error(user: ScimUser) -> str {
 }
 
 priv fn scim_group_error(group: ScimGroup) -> str {
+    if !group.tenant_id.is_empty() {
+        let te = tenant_id_error(group.tenant_id)
+        if !te.is_empty() { return "scim: ${te}" }
+    }
     let e = scim_schemas_error(group.schemas, SCIM_GROUP_SCHEMA)
     if !e.is_empty() { return e }
     e = scim_text_error(group.display_name, "displayName", 512, true)
@@ -343,6 +359,8 @@ priv fn scim_group_error(group: ScimGroup) -> str {
         e = scim_text_error(m.value, "members.value", 256, true)
         if !e.is_empty() { return e }
         e = scim_text_error(m.ref_url, "members.$$ref", 2048, false)
+        if !e.is_empty() { return e }
+        e = safe_ref_url_error(m.ref_url, "members.$$ref")
         if !e.is_empty() { return e }
         e = scim_text_error(m.display, "members.display", 512, false)
         if !e.is_empty() { return e }
@@ -437,7 +455,20 @@ priv fn scim_meta_json(meta: ScimMeta) -> str {
     "{${std.text.join(parts, ",")}}"
 }
 
+// Default encoding is safe to return to a client or log: the
+// write-only password is never included. Persisting a password
+// hash input requires the explicitly named storage variant.
 pub fn scim_user_encode(user: ScimUser) -> Result<str, str> {
+    let redacted = user.clone()
+    redacted.password = ""
+    scim_user_encode_inner(redacted)
+}
+
+pub fn scim_user_encode_with_password_for_storage(user: ScimUser) -> Result<str, str> {
+    scim_user_encode_inner(user)
+}
+
+priv fn scim_user_encode_inner(user: ScimUser) -> Result<str, str> {
     let e = scim_user_error(user)
     if !e.is_empty() { return .Err(e) }
     let parts = Vec.new<str>()
@@ -480,6 +511,7 @@ pub fn scim_user_encode(user: ScimUser) -> Result<str, str> {
 // attribute is stripped, per RFC 7643 section 4.1.2.
 pub fn scim_user_encode_public(user: ScimUser) -> Result<str, str> {
     let redacted = ScimUser {
+        tenant_id: user.tenant_id.clone(),
         schemas: user.schemas.clone(),
         id: user.id.clone(),
         external_id: user.external_id.clone(),
@@ -534,6 +566,30 @@ pub fn scim_group_encode(group: ScimGroup) -> Result<str, str> {
     .Ok("{${std.text.join(parts, ",")}}")
 }
 
+// Unknown attributes are refused explicitly rather than decoded
+// and silently dropped: extension schemas are not modelled here,
+// so accepting them would lose data (including tenant/role
+// extensions) on round-trip.
+priv fn scim_unknown_key_error(keys: Vec<str>, allowed: Vec<str>, what: str) -> str {
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        let key = ascii_lower(keys[i])
+        let found = false
+        let j: u64 = 0
+        loop {
+            if j >= allowed.len() { break }
+            if key == ascii_lower(allowed[j]) { found = true }
+            j = j + 1
+        }
+        if !found {
+            return "scim: unknown attribute ${keys[i]} on ${what} is refused"
+        }
+        i = i + 1
+    }
+    ""
+}
+
 // ---------- decoding ----------
 
 priv fn scim_decode_schemas(json: str, keys: Vec<str>, core: str) -> Result<Vec<str>, str> {
@@ -555,6 +611,9 @@ priv fn scim_decode_meta(json: str, keys: Vec<str>) -> Result<ScimMeta, str> {
     let e = json_object_error(raw, 16384)
     if !e.is_empty() { return .Err("scim: meta: ${e}") }
     let meta_keys = json_keys(raw)
+    let uk = scim_unknown_key_error(meta_keys,
+        ["resourceType", "created", "lastModified", "location", "version"], "meta")
+    if !uk.is_empty() { return .Err(uk) }
     let resource_type_r = opt_str(raw, meta_keys, "resourceType")
     let resource_type = match resource_type_r {
         .Ok(v) => v,
@@ -593,6 +652,9 @@ priv fn scim_decode_multi(json: str, keys: Vec<str>, field: str) -> Result<Vec<S
         let e = json_object_error(raw, 16384)
         if !e.is_empty() { return .Err("scim: ${field} entry: ${e}") }
         let item_keys = json_keys(raw)
+        let uk = scim_unknown_key_error(item_keys,
+            ["value", "display", "type", "$$ref", "primary"], field)
+        if !uk.is_empty() { return .Err(uk) }
         let value_r = req_str(raw, item_keys, "value")
         let value = match value_r { .Ok(v) => v, .Err(m) => return .Err(m) }
         let display_r = opt_str(raw, item_keys, "display")
@@ -626,6 +688,10 @@ priv fn scim_decode_name(json: str, keys: Vec<str>) -> Result<ScimName, str> {
     let e = json_object_error(raw, 16384)
     if !e.is_empty() { return .Err("scim: name: ${e}") }
     let name_keys = json_keys(raw)
+    let uk = scim_unknown_key_error(name_keys,
+        ["formatted", "givenName", "familyName", "middleName",
+         "honorificPrefix", "honorificSuffix"], "name")
+    if !uk.is_empty() { return .Err(uk) }
     let formatted_r = opt_str(raw, name_keys, "formatted")
     let formatted = match formatted_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let given_r = opt_str(raw, name_keys, "givenName")
@@ -667,6 +733,10 @@ priv fn scim_decode_addresses(json: str, keys: Vec<str>) -> Result<Vec<ScimAddre
         let e = json_object_error(raw, 16384)
         if !e.is_empty() { return .Err("scim: addresses entry: ${e}") }
         let item_keys = json_keys(raw)
+        let uk = scim_unknown_key_error(item_keys,
+            ["formatted", "streetAddress", "locality", "region",
+             "postalCode", "country", "type", "primary"], "addresses")
+        if !uk.is_empty() { return .Err(uk) }
         let formatted_r = opt_str(raw, item_keys, "formatted")
         let formatted = match formatted_r { .Ok(v) => v, .Err(m) => return .Err(m) }
         let street_r = opt_str(raw, item_keys, "streetAddress")
@@ -708,6 +778,12 @@ pub fn scim_user_decode(json: str) -> Result<ScimUser, str> {
     let e = json_object_error(json, 262144)
     if !e.is_empty() { return .Err("scim: ${e}") }
     let keys = json_keys(json)
+    let uk = scim_unknown_key_error(keys,
+        ["schemas", "id", "externalId", "userName", "name", "displayName",
+         "nickName", "profileUrl", "title", "userType", "preferredLanguage",
+         "locale", "timezone", "active", "password", "emails",
+         "phoneNumbers", "addresses", "groups", "meta"], "User")
+    if !uk.is_empty() { return .Err(uk) }
     let schemas_r = scim_decode_schemas(json, keys, SCIM_USER_SCHEMA)
     let schemas = match schemas_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let user = ScimUser.new("")
@@ -766,6 +842,10 @@ pub fn scim_group_decode(json: str) -> Result<ScimGroup, str> {
     let e = json_object_error(json, 262144)
     if !e.is_empty() { return .Err("scim: ${e}") }
     let keys = json_keys(json)
+    let uk = scim_unknown_key_error(keys,
+        ["schemas", "id", "externalId", "displayName", "members", "meta"],
+        "Group")
+    if !uk.is_empty() { return .Err(uk) }
     let schemas_r = scim_decode_schemas(json, keys, SCIM_GROUP_SCHEMA)
     let schemas = match schemas_r { .Ok(v) => v, .Err(m) => return .Err(m) }
     let group = ScimGroup.new("")
@@ -787,6 +867,9 @@ pub fn scim_group_decode(json: str) -> Result<ScimGroup, str> {
             e = json_object_error(raw, 16384)
             if !e.is_empty() { return .Err("scim: members entry: ${e}") }
             let item_keys = json_keys(raw)
+            let uk = scim_unknown_key_error(item_keys,
+                ["value", "$$ref", "display", "type"], "members")
+            if !uk.is_empty() { return .Err(uk) }
             let value_r = req_str(raw, item_keys, "value")
             let value = match value_r { .Ok(v) => v, .Err(m) => return .Err(m) }
             let ref_r = opt_str(raw, item_keys, "$$ref")
@@ -812,6 +895,78 @@ pub fn scim_group_decode(json: str) -> Result<ScimGroup, str> {
     e = scim_group_error(group)
     if !e.is_empty() { return .Err(e) }
     .Ok(group)
+}
+
+// Decode a client-supplied create/replace payload. Server-owned
+// readOnly attributes (id, meta, and a user's groups) must be
+// absent: a provisioning or self-service client cannot choose its
+// id, forge meta, or place itself in a group (e.g. admins) by
+// echoing them. Use scim_user_decode only for server-produced
+// representations. Stamp tenant_id from the authenticated context
+// after decoding; it is never read from the payload.
+pub fn scim_user_decode_client(json: str) -> Result<ScimUser, str> {
+    let e = json_object_error(json, 262144)
+    if !e.is_empty() { return .Err("scim: ${e}") }
+    let keys = json_keys(json)
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        let key = ascii_lower(keys[i])
+        if key == "id" || key == "meta" || key == "groups" {
+            return .Err("scim: readOnly attribute ${keys[i]} must not be supplied by a client")
+        }
+        i = i + 1
+    }
+    scim_user_decode(json)
+}
+
+pub fn scim_group_decode_client(json: str) -> Result<ScimGroup, str> {
+    let e = json_object_error(json, 262144)
+    if !e.is_empty() { return .Err("scim: ${e}") }
+    let keys = json_keys(json)
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        let key = ascii_lower(keys[i])
+        if key == "id" || key == "meta" {
+            return .Err("scim: readOnly attribute ${keys[i]} must not be supplied by a client")
+        }
+        i = i + 1
+    }
+    scim_group_decode(json)
+}
+
+// Composite tenant-scoped uniqueness key. Refuses unscoped
+// resources and cross-tenant lookups instead of letting identical
+// userName/externalId values collide across tenants.
+pub fn scim_user_tenant_key(tenant_id: str, user: ScimUser) -> Result<str, str> {
+    let e = tenant_id_error(tenant_id)
+    if !e.is_empty() { return .Err(e) }
+    if user.tenant_id != tenant_id {
+        return .Err("scim: user is not in the caller tenant")
+    }
+    let identity = if !user.external_id.is_empty() {
+        user.external_id.clone()
+    } else {
+        user.user_name.clone()
+    }
+    if identity.is_empty() { return .Err("scim: user identity is empty") }
+    .Ok("${tenant_id}\n${ascii_lower(identity)}")
+}
+
+pub fn scim_group_tenant_key(tenant_id: str, group: ScimGroup) -> Result<str, str> {
+    let e = tenant_id_error(tenant_id)
+    if !e.is_empty() { return .Err(e) }
+    if group.tenant_id != tenant_id {
+        return .Err("scim: group is not in the caller tenant")
+    }
+    let identity = if !group.external_id.is_empty() {
+        group.external_id.clone()
+    } else {
+        group.display_name.clone()
+    }
+    if identity.is_empty() { return .Err("scim: group identity is empty") }
+    .Ok("${tenant_id}\n${ascii_lower(identity)}")
 }
 
 // ---------- ListResponse (RFC 7644 section 3.4.2) ----------
@@ -969,6 +1124,80 @@ pub struct ScimPatch {
     pub operations: Vec<ScimPatchOperation>
 }
 
+priv fn scim_patch_root_refused(root: str) -> bool {
+    root == "id" || root == "meta" || root == "groups"
+        || root == "schemas" || root == "password"
+}
+
+// The path is parsed, not carried blindly: the attribute path
+// must satisfy the filter attribute-path grammar, a value-path
+// bracket must hold a valid filter, and readOnly roots (id,
+// meta, groups, schemas) plus password are refused. Password
+// changes belong in a dedicated credential flow, not PatchOp.
+priv fn scim_patch_path_error(path: str) -> str {
+    if path.is_empty() { return "" }
+    let attr_part = path.clone()
+    let bracket = (try path.find("[")).ok()
+    if bracket is .Some(bi) {
+        attr_part = path[0..bi].clone()
+        let close = (try path.find("]")).ok()
+        if close is .None || (close ?? 0) <= bi + 1 {
+            return "scim: patch path value filter is malformed"
+        }
+        let ci = close ?? 0
+        let inner = path[bi + 1..ci]
+        if scim_filter_parse(inner) is .Err(_) {
+            return "scim: patch path value filter is malformed"
+        }
+        let tail = path[ci + 1..path.len()]
+        if !tail.is_empty() && !tail.starts_with(".") {
+            return "scim: patch path is malformed"
+        }
+        if tail.len() > 1 {
+            let sub_e = filter_attr_path_error(tail[1..tail.len()])
+            if !sub_e.is_empty() { return "scim: patch path is malformed" }
+        }
+    } else if path.contains("]") {
+        return "scim: patch path is malformed"
+    }
+    let attr_e = filter_attr_path_error(attr_part)
+    if !attr_e.is_empty() { return "scim: patch path is malformed" }
+    let key = filter_attr_key(attr_part)
+    let root = key.clone()
+    let dot = (try key.find(".")).ok()
+    if dot is .Some(di) { root = key[0..di].clone() }
+    if scim_patch_root_refused(root) {
+        return "scim: patch path ${root} is readOnly or refused"
+    }
+    ""
+}
+
+// A pathless add/replace carries an attribute object; its keys
+// get the same readOnly refusal as explicit paths.
+priv fn scim_patch_value_object_error(value_json: str) -> str {
+    let e = json_object_error(value_json, 262144)
+    if !e.is_empty() {
+        return "scim: pathless patch value must be an attribute object"
+    }
+    let keys = json_keys(value_json)
+    if keys.is_empty() {
+        return "scim: pathless patch value holds no attributes"
+    }
+    let i: u64 = 0
+    loop {
+        if i >= keys.len() { break }
+        let key = filter_attr_key(keys[i])
+        let root = key.clone()
+        let dot = (try key.find(".")).ok()
+        if dot is .Some(di) { root = key[0..di].clone() }
+        if scim_patch_root_refused(root) {
+            return "scim: patch value attribute ${root} is readOnly or refused"
+        }
+        i = i + 1
+    }
+    ""
+}
+
 priv fn scim_patch_error(patch: ScimPatch) -> str {
     if patch.operations.is_empty() {
         return "scim: patch holds no operations"
@@ -992,6 +1221,8 @@ priv fn scim_patch_error(patch: ScimPatch) -> str {
         if op == "remove" && !operation.value_json.is_empty() {
             return "scim: remove operation must not carry a value"
         }
+        let path_e = scim_patch_path_error(operation.path)
+        if !path_e.is_empty() { return path_e }
         if op != "remove" {
             if operation.value_json.is_empty()
                 || operation.value_json.len() > 262144 {
@@ -999,6 +1230,14 @@ priv fn scim_patch_error(patch: ScimPatch) -> str {
             }
             let doc = (try std.json.Doc.parse(operation.value_json)).ok()
             if doc is .None { return "scim: patch value is not valid json" }
+            let dup_e = json_duplicate_key_error(operation.value_json)
+            if !dup_e.is_empty() {
+                return "scim: patch value: ${dup_e}"
+            }
+            if operation.path.is_empty() {
+                let value_e = scim_patch_value_object_error(operation.value_json)
+                if !value_e.is_empty() { return value_e }
+            }
         }
         i = i + 1
     }

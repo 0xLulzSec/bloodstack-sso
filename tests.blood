@@ -15,6 +15,7 @@ fn ent(start: u8) -> Vec<u8> {
 
 fn demo_user() -> ScimUser {
     let user = ScimUser.new("bjensen@example.com")
+    user.tenant_id = "tenant-a"
     user.id = "2819c223-7f76-453a-919d-413861904646"
     user.external_id = "701984"
     user.display_name = "Barbara Jensen"
@@ -48,6 +49,7 @@ fn demo_user() -> ScimUser {
 
 fn demo_group() -> ScimGroup {
     let group = ScimGroup.new("Tour Guides")
+    group.tenant_id = "tenant-a"
     group.id = "5c8ee283-08c4-47b2-b29f-0571a5a335b8"
     group.external_id = "701985"
     group.members.push(ScimGroupMember {
@@ -105,7 +107,10 @@ test "scim user password is write only in public encode" {
     let user = demo_user()
     user.password = "s3cret-value"
     let full = scim_user_encode(user)
-    assert full is .Ok(v) && v.contains("\"password\":\"s3cret-value\"")
+    assert full is .Ok(v) && !v.contains("password")
+        && !v.contains("s3cret-value")
+    let stored = scim_user_encode_with_password_for_storage(user)
+    assert stored is .Ok(v) && v.contains("\"password\":\"s3cret-value\"")
     let public = scim_user_encode_public(user)
     assert public is .Ok(v) && !v.contains("password")
         && !v.contains("s3cret-value")
@@ -384,6 +389,7 @@ test "scim filter evaluation over group" {
 
 fn saml_sp() -> SamlSpConfig {
     SamlSpConfig {
+        tenant_id: "tenant-a",
         entity_id: "https://app.example.com/saml",
         acs_url: "https://app.example.com/saml/acs",
         name_id_format: "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
@@ -399,8 +405,9 @@ fn saml_idp() -> SamlIdpConfig {
 
 fn saml_pending() -> SamlPendingRequest {
     SamlPendingRequest {
+        tenant_id: "tenant-a",
         request_id: "_req12345678",
-        relay_state: "relay-1",
+        relay_state: "",
         expires_at: NOW + 600,
     }
 }
@@ -466,7 +473,7 @@ test "saml authn request generation" {
         && v.post_form_html.contains("name=\"SAMLRequest\"")
         && v.post_form_html.contains("name=\"RelayState\" value=\"relay-1\"")
     let req = match r { .Ok(v) => v, .Err(_) => SamlAuthnRequest {
-        id: "", xml: "", post_form_html: "", relay_state: "", expires_at: 0 } }
+        tenant_id: "", id: "", xml: "", post_form_html: "", relay_state: "", expires_at: 0 } }
     let pending = saml_pending_from_request(req)
     assert pending.request_id == req.id && pending.relay_state == "relay-1"
     assert xml_parse_document(req.xml) is .Ok(v) && v.local_name == "AuthnRequest"
@@ -513,11 +520,11 @@ test "saml response structural parse with signature shape" {
         .Err(_) => SamlResponse {
                 id: "", issue_instant: 0, destination: "",
                 in_response_to: "", issuer: "", status_code: "",
-                sub_status_code: "", assertion_id: "",
+                sub_status_code: "", assertion_id: "", assertion_issue_instant: 0,
                 assertion_issuer: "", name_id: "", name_id_format: "",
                 session_index: "", authn_instant: 0,
                 authn_context_class_ref: "", conditions_not_before: 0,
-                conditions_not_on_or_after: 0, audiences: Vec.new<str>(),
+                conditions_not_on_or_after: 0, audiences: Vec.new<str>(), audience_restrictions: Vec.new<Vec<str>>(),
                 recipient: "", subject_not_before: 0,
                 subject_not_on_or_after: 0, subject_in_response_to: "",
                 attributes: Vec.new<SamlAttribute>(),
