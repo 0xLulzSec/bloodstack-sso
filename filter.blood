@@ -58,6 +58,7 @@ priv fn filter_node(kind: str) -> ScimFilterNode {
 priv fn filter_empty_value_refused(operator: str) -> bool {
     operator == "co" || operator == "sw" || operator == "ew"
         || operator == "ne" || operator == "gt" || operator == "ge"
+        || operator == "eq"
 }
 
 priv fn FilterParser.skip_ws(mut p: FilterParser) {
@@ -109,8 +110,20 @@ priv fn FilterParser.peek_word(p: FilterParser, word: str) -> bool {
         else { break }
     }
     if pos + word.len() > p.input.len() { return false }
-    let slice = p.input[pos..pos + word.len()]
-    if !eq_ignore_case(slice, word) { return false }
+    // Byte-wise ASCII compare, never a str slice: slicing
+    // input[pos..pos + word.len()] cuts a multibyte character
+    // in half (scim_filter_parse of two e-acutes panicked
+    // peeking for "not"). word is always an ASCII operator.
+    let wi: u64 = 0
+    loop {
+        if wi >= word.len() { break }
+        let ib = p.input.byte(pos + wi)
+        let wb = word.byte(wi)
+        let il = if ib >= 65 && ib <= 90 { ib + 32 } else { ib }
+        let wl = if wb >= 65 && wb <= 90 { wb + 32 } else { wb }
+        if il != wl { return false }
+        wi = wi + 1
+    }
     let after = pos + word.len()
     if after < p.input.len() && filter_word_char(p.input.byte(after)) {
         return false
@@ -581,8 +594,10 @@ priv fn FilterParser.parse_primary(mut p: FilterParser) -> Result<i64, str> {
     }
     // An empty comparison string is a match-all enumeration
     // oracle for co/sw/ew (every present value contains, starts
-    // with, and ends with "") and for ne/gt/ge. eq/lt/le against
-    // "" match nothing here and stay legal.
+    // with, and ends with "") and for ne/gt/ge. eq "" is refused
+    // too: an empty attribute is absent in this model (eq null
+    // matches it), so eq "" could only mislead. lt/le against ""
+    // match nothing and stay legal.
     if node.value_kind == "string" && node.value_text.is_empty()
         && filter_empty_value_refused(operator) {
         return .Err("scim filter: ${operator} needs a non-empty string value")
@@ -1069,7 +1084,7 @@ priv fn filter_fraction_key(s: str) -> str {
         if i >= s.len() || digits.len() >= 9 { break }
         let b = s.byte(i)
         if b < 48 || b > 57 { break }
-        digits.push(s[i..i + 1])
+        digits = "${digits}${b - 48}"
         i = i + 1
     }
     loop {

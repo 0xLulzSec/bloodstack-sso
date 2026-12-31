@@ -2907,9 +2907,10 @@ test "differential config metadata constructor refusals" {
     // normalized into the allowlist.
     assert url_is_secure("https://[::1]/acs")
     assert url_is_secure("http://[::1]/acs")
-    assert url_is_secure("https://[2001:db8::1]/acs")
-    assert url_is_secure("https://[::ffff:192.0.2.1]/acs")
-    assert url_is_secure("https://[2001:db8:0:0:0:0:2:1]/acs")
+    assert !url_is_secure("https://[2001:db8::1]/acs")
+    assert url_is_secure("https://[2606:4700:4700::1111]/acs")
+    assert !url_is_secure("https://[::ffff:192.0.2.1]/acs")
+    assert !url_is_secure("https://[2001:db8:0:0:0:0:2:1]/acs")
     assert !url_is_secure("http://[2001:db8::1]/acs")
     assert !url_is_secure("http://[0:0:0:0:0:0:0:1]/acs")
     // Alternate IPv4 spellings browsers resolve as
@@ -2921,7 +2922,8 @@ test "differential config metadata constructor refusals" {
     assert !url_is_secure("https://127.1/acs")
     assert !url_is_secure("https://127.000.0.1/acs")
     assert !url_is_secure("https://0x7f000001/acs")
-    assert url_is_secure("https://192.0.2.10/acs")
+    assert !url_is_secure("https://192.0.2.10/acs")
+    assert url_is_secure("https://8.8.8.8/acs")
     assert !url_is_secure("http://192.0.2.10/acs")
     assert url_is_secure("http://127.0.0.1/acs")
     assert url_is_secure("https://123.example.com/acs")
@@ -3000,7 +3002,7 @@ test "differential config metadata constructor refusals" {
     sp3.acs_url = "https://[not-an-ip]/saml/acs"
     assert saml_authn_request_xml(sp3, saml_idp(), req_id,
         NOW, false, false) is .Err(_)
-    sp3.acs_url = "https://[2001:db8::1]/saml/acs"
+    sp3.acs_url = "https://[2606:4700:4700::1111]/saml/acs"
     assert saml_authn_request_xml(sp3, saml_idp(), req_id,
         NOW, false, false) is .Ok(_)
     // SCIM meta consistency: lastModified before created
@@ -3300,4 +3302,183 @@ test "audit saml ecdsa uri transforms and duplicate canonical keys" {
     assert scim_patch_decode(
         "${head}{\"op\":\"add\",\"value\":{\"userName\":\"a\",\"${user_urn}:USERNAME\":\"victim\"}}]}")
         is .Err(_)
+}
+
+test "audit sso01 filter multibyte peek does not panic" {
+    // Trigger: peek_word sliced input[0..3] through the second
+    // multibyte character. Must be a clean Err, never a panic.
+    assert scim_filter_parse("éé") is .Err(_)
+    assert scim_filter_parse("userName eq \"é\" and éé") is .Err(_)
+    assert scim_filter_parse("not (userName eq \"é\")") is .Ok(_)
+    assert scim_filter_parse("userName eq \"bjensen@example.com\"") is .Ok(_)
+}
+
+test "audit sso02 scim json case smuggling refused" {
+    assert scim_user_decode(
+        "{\"USERNAME\":\"victim\",\"userName\":\"attacker\"}") is .Err(_)
+    assert scim_user_decode(
+        "{\"userName\":\"a\",\"emails\":[{\"VALUE\":\"x@y.z\",\"value\":\"a@b.c\"}]}")
+        is .Err(_)
+    assert scim_list_decode(
+        "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:ListResponse\"],\"totalResults\":0,\"bogus\":1}")
+        is .Err(_)
+    assert scim_error_decode(
+        "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:Error\"],\"status\":\"400\",\"STATUS\":\"200\"}")
+        is .Err(_)
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"OP\":\"remove\",\"path\":\"active\",\"value\":true}]}")
+        is .Err(_)
+    // Positive edge: one case-variant spelling alone decodes.
+    assert scim_user_decode("{\"USERNAME\":\"a@example.com\"}") is .Ok(v)
+        && v.user_name == "a@example.com"
+}
+
+test "audit sso03 patchop nested extension readonly refused" {
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"urn:example:ext\":{\"groups\":[{\"value\":\"admins\"}],\"id\":\"y\"}}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"name\",\"value\":{\"givenName\":\"A\",\"id\":\"y\"}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"name.givenName\",\"value\":\"Ada\"}]}")
+        is .Ok(_)
+}
+
+test "audit sso04 saml verify fail closed presence is not verification" {
+    let parsed = parse_saml_response_unverified(saml_good_xml())
+    assert parsed is .Ok(_)
+    let response = match parsed {
+        .Ok(v) => v,
+        .Err(_) => saml_pending_response_stub(),
+    }
+    assert saml_signature_presence(response) is .Ok(_)
+    assert saml_verify(saml_good_xml(), saml_pending(), NOW + 60, 60)
+        is .Err(m)
+        && m.contains("XML Signature verification is not implemented")
+}
+
+test "audit sso05 filter ne type urn number empty" {
+    let user = demo_user()
+    assert !scim_filter_matches_user(
+        filter_ok("active ne \"true\""), user)
+    assert !scim_filter_matches_user(
+        filter_ok("userName ne true"), user)
+    assert !scim_filter_matches_user(
+        filter_ok("userName ne 123"), user)
+    assert scim_filter_parse(
+        "urn:evil:ext:userName eq \"bjensen@example.com\"") is .Err(_)
+    assert !scim_filter_matches_user(
+        filter_ok("externalId eq 9007199254740993"), user)
+    assert scim_filter_parse("displayName eq \"\"") is .Err(_)
+    assert scim_filter_matches_user(
+        filter_ok("userName ne \"other@example.com\""), user)
+    assert scim_filter_matches_user(
+        filter_ok("urn:ietf:params:scim:schemas:core:2.0:User:userName eq \"bjensen@example.com\""),
+        user)
+}
+
+test "audit sso06 tenant key username list bounds tenant id" {
+    let a = demo_user()
+    a.external_id = "ext-a"
+    let b = demo_user()
+    b.external_id = "ext-b"
+    let ka = scim_user_tenant_key("tenant-a", a)
+    let kb = scim_user_tenant_key("tenant-a", b)
+    assert ka is .Ok(x) && kb is .Ok(y) && x == y
+    let evil = demo_user()
+    evil.user_name = "victim\ntenant-b"
+    assert scim_user_tenant_key("tenant-a", evil) is .Err(_)
+    assert tenant_id_error("Tenant-A").len() > 0
+    assert tenant_id_error("...").len() > 0
+    assert tenant_id_error("-tenant").len() > 0
+    assert tenant_id_error(".tenant").len() > 0
+    assert tenant_id_error("tenant-a").is_empty()
+    assert scim_list_decode(
+        "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:ListResponse\"],\"totalResults\":1,\"itemsPerPage\":0,\"Resources\":[{\"id\":\"1\"}]}")
+        is .Err(_)
+    assert scim_list_decode(
+        "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:ListResponse\"],\"totalResults\":1,\"startIndex\":999999999,\"Resources\":[{\"id\":\"1\"}]}")
+        is .Err(_)
+    assert scim_list_decode(
+        "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:ListResponse\"],\"totalResults\":1,\"itemsPerPage\":1,\"Resources\":[{\"id\":\"1\",\"meta\":{\"password\":\"x\"}}]}")
+        is .Err(_)
+}
+
+test "audit sso07 json surrogate pair duplicate key" {
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    assert scim_patch_decode(
+        "${head}{\"op\":\"add\",\"value\":{\"displayName\":\"x\",\"😀\":1,\"\\ud83d\\ude00\":2}}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"displayName\",\"value\":\"😀\"}]}")
+        is .Ok(_)
+}
+
+test "audit sso08 secure url ip literal global unicast only" {
+    assert !url_is_secure("https://[garbage]/acs")
+    assert !url_is_secure("https://[0::1]/acs")
+    assert !url_is_secure("https://[::ffff:127.0.0.1]/acs")
+    assert !url_is_secure("https://127.1/acs")
+    assert !url_is_secure("https://0x7f000001/acs")
+    assert !url_is_secure("https://10.0.0.5/acs")
+    assert !url_is_secure("https://192.168.1.1/acs")
+    assert !url_is_secure("https://[fe80::1]/acs")
+    assert !url_is_secure("https://example.com\\@evil.example.com/acs")
+    assert url_is_secure("https://8.8.8.8/acs")
+    assert url_is_secure("https://[2606:4700:4700::1111]/acs")
+    assert url_is_secure("http://127.0.0.1/acs")
+    assert url_is_secure("http://[::1]/acs")
+    let user = demo_user()
+    user.meta.location = "/Users/%2e%2e/admin"
+    assert scim_user_encode_public(user) is .Err(_)
+    user.meta.location = "/Users/../admin"
+    assert scim_user_encode_public(user) is .Err(_)
+    user.meta.location = "/v2/Users/1"
+    assert scim_user_encode_public(user) is .Ok(_)
+}
+
+test "audit sso09 handbuilt cyclic filter refused" {
+    let node = ScimFilterNode {
+        kind: "and", attr_path: "", operator: "",
+        value_kind: "", value_text: "", value_bool: false,
+        sub_attr: "", left: 0, right: 0,
+    }
+    let filter = ScimFilter { nodes: [node], root: 0 }
+    assert !scim_filter_matches_user(filter, demo_user())
+    assert scim_filter_to_string(filter).is_empty()
+    assert scim_filter_matches_user(
+        filter_ok("active eq true"), demo_user())
+}
+
+test "audit sso10 scim text patch tail email edges" {
+    let user = demo_user()
+    user.id = "bad\nid"
+    assert scim_user_encode_public(user) is .Err(_)
+    user.id = "ok-id"
+    user.display_name = "Bad\nName"
+    assert scim_user_encode_public(user) is .Err(_)
+    user.display_name = "Barbara Jensen"
+    user.emails = [ScimMultiValue.of("@example.com", "work", true)]
+    assert scim_user_encode_public(user) is .Err(_)
+    let head = "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":["
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"emails[type eq \\\"work\\\"].\",\"value\":\"a@b.c\"}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"emails[type eq \\\"work\\\"].value.extra\",\"value\":\"a@b.c\"}]}")
+        is .Err(_)
+    assert scim_patch_decode(
+        "${head}{\"op\":\"replace\",\"path\":\"emails[type eq \\\"work\\\"].value\",\"value\":\"a@b.c\"}]}")
+        is .Ok(_)
+}
+
+test "audit sso12 signaturevalue strict base64 at parse" {
+    let garbage = saml_xml_with_signature(
+        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>not!base64</ds:SignatureValue></ds:Signature>")
+    assert parse_saml_response_unverified(garbage) is .Err(m)
+        && m.contains("SignatureValue")
+    assert parse_saml_response_unverified(saml_good_xml()) is .Ok(_)
 }

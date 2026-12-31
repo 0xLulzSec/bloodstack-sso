@@ -28,6 +28,20 @@ priv fn str_of_bytes(bs: Vec<u8>) -> Result<str, str> {
     }
 }
 
+// String form of a buffer this package built itself from ASCII
+// alphabet bytes or bytes copied out of an already-valid str
+// (base64, hex, JSON/XML escaping, whitespace stripping). The
+// conversion cannot fail on such a buffer; this is never used
+// to decode untrusted bytes, which goes through str_of_bytes
+// and fails closed.
+priv fn buf_str(buf: std.bytes.Bytes) -> str {
+    let r = try buf.to_str()
+    match r {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
 priv fn bytes_slice(bs: Vec<u8>, start: u64, end: u64) -> Vec<u8> {
     let out = Vec.new<u8>()
     let i = start
@@ -57,7 +71,7 @@ pub fn b64url_encode(bs: Vec<u8>) -> str {
         if has2 { buf.push_byte(B64URL.byte(b2 & 63)) }
         i = i + 3
     }
-    buf.to_str() ?? ""
+    buf_str(buf)
 }
 
 priv fn hex_upper(n: u8) -> u8 {
@@ -93,7 +107,7 @@ pub fn json_escape(s: str) -> str {
         }
         i = i + 1
     }
-    buf.to_str() ?? ""
+    buf_str(buf)
 }
 
 priv fn json_str(s: str) -> str {
@@ -328,6 +342,146 @@ priv fn numeric_host_spelling(host: str) -> bool {
     true
 }
 
+priv fn ipv4_octets(s: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if !valid_ipv4_literal(s) { return out }
+    let parts = s.split(".")
+    let i: u64 = 0
+    loop {
+        if i >= parts.len() { break }
+        out.push(std.num.parse_u64(parts[i]) ?? 256)
+        i = i + 1
+    }
+    out
+}
+
+// Global unicast only (IANA special-purpose registries): an IP
+// literal host that is private, CGNAT, link-local, multicast,
+// documentation, benchmarking, reserved, or a non-canonical
+// loopback spelling is an SSRF/differential shape when a caller
+// fetches or redirects to a configured URL. The one exception
+// is the canonical loopback literal, for local development.
+priv fn ipv4_host_allowed(s: str) -> bool {
+    if s == "127.0.0.1" { return true }
+    let o = ipv4_octets(s)
+    if o.len() != 4 { return false }
+    let a = o[0]
+    let b = o[1]
+    if a == 0 || a == 10 || a == 127 || a >= 224 { return false }
+    if a == 100 && b >= 64 && b <= 127 { return false }
+    if a == 169 && b == 254 { return false }
+    if a == 172 && b >= 16 && b <= 31 { return false }
+    if a == 192 && (b == 0 || b == 88 || b == 168) { return false }
+    if a == 192 && b == 31 && o[2] == 196 { return false }
+    if a == 192 && b == 52 && o[2] == 193 { return false }
+    if a == 192 && b == 175 && o[2] == 48 { return false }
+    if a == 198 && (b == 18 || b == 19 || b == 51) { return false }
+    if a == 203 && b == 0 && o[2] == 113 { return false }
+    true
+}
+
+priv fn ipv6_groups(s: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if !valid_ipv6_literal(s) { return out }
+    let compression = (try s.find("::")).ok()
+    let left = s.clone()
+    let right = ""
+    let has_compression = false
+    if compression is .Some(idx) {
+        has_compression = true
+        left = s[0..idx].clone()
+        right = s[idx + 2..s.len()].clone()
+    }
+    let sides: Vec<str> = if has_compression {
+        [left.clone(), right.clone()]
+    } else {
+        [left.clone()]
+    }
+    let expanded = Vec.new<u64>()
+    let si: u64 = 0
+    loop {
+        if si >= sides.len() { break }
+        let side_groups = Vec.new<u64>()
+        if !sides[si].is_empty() {
+            let parts = sides[si].split(":")
+            let i: u64 = 0
+            loop {
+                if i >= parts.len() { break }
+                if parts[i].contains(".") {
+                    let o = ipv4_octets(parts[i])
+                    if o.len() != 4 { return out }
+                    side_groups.push(o[0] * 256 + o[1])
+                    side_groups.push(o[2] * 256 + o[3])
+                } else {
+                    let value: u64 = 0
+                    let j: u64 = 0
+                    loop {
+                        if j >= parts[i].len() { break }
+                        value = value * 16
+                            + hex_val(parts[i].byte(j)).to_u64()
+                        j = j + 1
+                    }
+                    side_groups.push(value)
+                }
+                i = i + 1
+            }
+        }
+        if si == 0 {
+            for g in side_groups { expanded.push(g) }
+            if has_compression {
+                // Fill below once the right side is counted.
+                expanded.push(999999)
+            }
+        } else {
+            let zeros = 8 - (expanded.len() - 1) - side_groups.len()
+            let zi: u64 = 0
+            let filled = Vec.new<u64>()
+            let ei: u64 = 0
+            loop {
+                if ei + 1 >= expanded.len() { break }
+                filled.push(expanded[ei])
+                ei = ei + 1
+            }
+            loop {
+                if zi >= zeros { break }
+                filled.push(0)
+                zi = zi + 1
+            }
+            for g in side_groups { filled.push(g) }
+            return filled
+        }
+        si = si + 1
+    }
+    expanded
+}
+
+// IPv6 host: canonical loopback, or global unicast 2000::/3
+// minus the special-purpose blocks inside it (documentation
+// 2001:db8::/32, benchmarking 2001:2::/48, ORCHID/Teredo and
+// friends in 2001::/23 except the globally reachable
+// 2001:1::1, 2001:1::2, 2001:3::/32, 2001:4:112::/48,
+// 2001:20::/28 ORCHIDv2 is not global either). IPv4-mapped and
+// other non-2000::/3 forms (including [0::1] and
+// [::ffff:127.0.0.1]) are refused outright.
+priv fn ipv6_host_allowed(s: str) -> bool {
+    if s == "::1" { return true }
+    let g = ipv6_groups(s)
+    if g.len() != 8 { return false }
+    if g[0] < 8192 || g[0] > 16383 { return false }
+    if g[0] == 8193 {
+        if g[1] == 3512 { return false }
+        if g[1] < 512 {
+            let global_special = (g[1] == 1 && g[2] == 0
+                    && g[3] == 0 && g[4] == 0 && g[5] == 0
+                    && g[6] == 0 && (g[7] == 1 || g[7] == 2))
+                || g[1] == 3
+                || (g[1] == 4 && g[2] == 274)
+            if !global_special { return false }
+        }
+    }
+    true
+}
+
 // Returns "" when valid, else a reason. Only https is accepted,
 // plus http on loopback hosts for local development. Fragments,
 // userinfo, spaces, and controls are refused.
@@ -335,6 +489,11 @@ priv fn secure_url_error(url: str, allow_query: bool) -> str {
     if url.is_empty() { return "url is empty" }
     if url.len() > 2048 { return "url is too long" }
     if has_space_or_control(url) { return "url contains space or control" }
+    // A backslash is a path separator to WHATWG URL parsers and
+    // an ordinary character to RFC 3986 parsers; that split is
+    // exactly how https://good.example\@evil.example style
+    // differentials happen, so it is refused everywhere.
+    if url.contains("\\") { return "url must not contain a backslash" }
     if url.contains("#") { return "url must not contain a fragment" }
     if !allow_query && url.contains("?") { return "url must not contain a query" }
     let scheme_end = (try url.find("://")).ok()
@@ -360,7 +519,10 @@ priv fn secure_url_error(url: str, allow_query: bool) -> str {
         if !valid_ipv6_literal(authority[1..ci]) {
             return "url host is malformed"
         }
-        host = authority[0..ci + 1].clone()
+        if !ipv6_host_allowed(authority[1..ci].clone()) {
+            return "url host is not a global unicast address"
+        }
+        host = "${authority[0..ci]}]"
         let tail = authority[ci + 1..authority.len()]
         if !tail.is_empty() {
             if !tail.starts_with(":") { return "url authority is malformed" }
@@ -405,6 +567,9 @@ priv fn secure_url_error(url: str, allow_query: bool) -> str {
         }
         if numeric_host_spelling(host) && !valid_ipv4_literal(host) {
             return "url host is malformed"
+        }
+        if valid_ipv4_literal(host) && !ipv4_host_allowed(host) {
+            return "url host is not a global unicast address"
         }
     }
     if scheme == "http" {
@@ -686,11 +851,26 @@ pub fn tenant_id_error(tenant_id: str) -> str {
     if tenant_id.is_empty() || tenant_id.len() > 128 {
         return "tenant id length is out of range"
     }
+    // Canonical form only: lowercase, starting and ending with
+    // a letter or digit, no empty dot segment. "Tenant-A" vs
+    // "tenant-a", "...", ".tenant", and "-tenant" are alias
+    // spellings of one scope to case-folding or path-joining
+    // stores, so they are refused instead of normalized.
+    if tenant_id.contains("..") {
+        return "tenant id contains an empty segment"
+    }
+    let first = tenant_id.byte(0)
+    let last = tenant_id.byte(tenant_id.len() - 1)
+    let edge_ok = ((first >= 97 && first <= 122)
+            || (first >= 48 && first <= 57))
+        && ((last >= 97 && last <= 122)
+            || (last >= 48 && last <= 57))
+    if !edge_ok { return "tenant id must start and end alphanumeric" }
     let i: u64 = 0
     loop {
         if i >= tenant_id.len() { break }
         let b = tenant_id.byte(i)
-        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let ok = (b >= 97 && b <= 122)
             || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
         if !ok { return "tenant id contains a refused character" }
         i = i + 1
@@ -727,9 +907,16 @@ priv fn safe_ref_url_error(url: str, field: str) -> str {
             return "scim: ${field} must not be protocol-relative"
         }
         // /%2f%2fevil and friends: a caller that percent-decodes
-        // before navigating turns this into //evil.
-        if url.starts_with("/%") {
-            return "scim: ${field} must not start with an encoded separator"
+        // before navigating turns this into //evil. Encoded
+        // separators and dot segments anywhere in the path are
+        // refused, not just at the head: /Users/%2e%2e/admin and
+        // /Users/../admin normalize differently per stack.
+        let lower = ascii_lower(url)
+        if url.starts_with("/%") || lower.contains("%2f")
+            || lower.contains("%5c") || lower.contains("%2e")
+            || url.contains("/../") || url.ends_with("/..")
+            || url.contains("/./") || url.ends_with("/.") {
+            return "scim: ${field} must not hold an encoded separator or dot segment"
         }
         return ""
     }
