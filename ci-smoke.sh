@@ -7,9 +7,9 @@
 # are pinned instead of the value), and a clean consumer package
 # running the README quick-start snippet through a path dependency.
 # Everything runs in a unique tmp dir; nothing is written into the
-# package itself. Note: this package's SAML verification fails
-# closed by design (see README limits) and the smoke pins that
-# statement rather than pretending sign-in works.
+# package itself. Note: SAML sign-in goes through the pinned-key
+# verifier (see README limits); the smoke pins the example's
+# statement of that boundary.
 set -u
 export PATH="$HOME/.blood/bin:$PATH"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
@@ -61,8 +61,8 @@ grep -q 'Destination="https://idp.example.com/sso"' "$TMP/example.txt" \
   || { echo "SMOKE FAIL: SAML AuthnRequest XML fields"; fails=$((fails+1)); }
 grep -qx 'POST form field: SAMLRequest to https://idp.example.com/sso' "$TMP/example.txt" \
   || { echo "SMOKE FAIL: POST form line"; fails=$((fails+1)); }
-grep -qx 'Response verification fails closed in this stage: XML Signature verification is not implemented, so no response is accepted for sign-in yet.' "$TMP/example.txt" \
-  || { echo "SMOKE FAIL: fail-closed statement missing"; fails=$((fails+1)); }
+grep -qx 'Response verification: verify_saml_response_with_key checks the XML Signature against a pinned IdP key; the keyless verify_saml_response always refuses.' "$TMP/example.txt" \
+  || { echo "SMOKE FAIL: verification statement missing"; fails=$((fails+1)); }
 
 # Replay-store example: first run records, second run in the
 # same directory refuses the replay, a corrupt store file
@@ -92,7 +92,7 @@ cp -r "$PWD" "$TMP/ws/bloodstack-sso"
 cat > "$TMP/ws/workspace.blood" <<'EOF'
 Workspace {
     members: ["consumer", "bloodstack-sso"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 EOF
 cat > "$TMP/ws/consumer/package.blood" <<'EOF'

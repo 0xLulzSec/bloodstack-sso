@@ -1,0 +1,1629 @@
+namespace bloodstack_sso
+
+// XML Signature (XMLDSig) verification for SAML responses, in
+// pure Blood: exclusive canonicalization (xml-exc-c14n, without
+// comments, with InclusiveNamespaces PrefixList support),
+// enveloped-signature transform, SHA-256/384/512 digests, and
+// RSA PKCS#1 v1.5 / ECDSA P-256 / P-384 signature verification
+// over a caller-pinned IdP public key. The standard library
+// crypto module offers hashes and Ed25519 only, so the bignum,
+// Montgomery multiplication, and elliptic-curve arithmetic below
+// are implemented here and fail closed on every malformed input.
+//
+// Trust model: the key is pinned by the caller (raw components,
+// SubjectPublicKeyInfo DER, or the key inside a pinned X.509
+// certificate). KeyInfo inside the message is never trusted,
+// fetched, or compared; certificate chains are not validated
+// because the pin itself is the trust anchor and rotation is
+// the caller's job. Verification is not constant-time; it runs
+// only on public data (message, signature, public key).
+
+pub const XML_EXC_C14N_NS: str = "http://www.w3.org/2001/10/xml-exc-c14n#"
+
+// A pinned IdP signing key. kind is "rsa", "ecdsa-p256", or
+// "ecdsa-p384"; only the fields for that kind are read. Build
+// one with the saml_idp_key_* constructors, which validate the
+// material; a hand-built value is re-validated at verify time.
+pub struct SamlIdpKey {
+    pub kind: str
+    pub rsa_modulus: Vec<u8>
+    pub rsa_exponent: Vec<u8>
+    pub ec_x: Vec<u8>
+    pub ec_y: Vec<u8>
+}
+
+priv fn strip_leading_zeros(bs: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0
+    loop {
+        if i + 1 >= bs.len() { break }
+        if bs[i] != 0 { break }
+        i = i + 1
+    }
+    bytes_slice(bs, i, bs.len())
+}
+
+priv fn byte_bitlen(b: u8) -> u64 {
+    let n: u64 = 0
+    let v = b.to_u64()
+    loop {
+        if v == 0 { break }
+        n = n + 1
+        v = v >> 1
+    }
+    n
+}
+
+// Policy floor: RSA-2048..4096, odd modulus, odd exponent in
+// [3, 2^32). Anything weaker or stranger is refused, not
+// verified leniently.
+priv fn rsa_key_error(modulus: Vec<u8>, exponent: Vec<u8>) -> str {
+    let n = strip_leading_zeros(modulus)
+    let e = strip_leading_zeros(exponent)
+    if n.len() < 256 || n.len() > 512 {
+        return "saml: RSA modulus length is refused (2048 to 4096 bits)"
+    }
+    if (n.len() - 1) * 8 + byte_bitlen(n[0]) < 2048 {
+        return "saml: RSA modulus is below 2048 bits"
+    }
+    if n[n.len() - 1] % 2 == 0 {
+        return "saml: RSA modulus must be odd"
+    }
+    if e.is_empty() || e.len() > 4 || e[e.len() - 1] % 2 == 0 {
+        return "saml: RSA exponent is refused"
+    }
+    if e.len() == 1 && e[0] < 3 {
+        return "saml: RSA exponent is refused"
+    }
+    ""
+}
+
+priv fn saml_idp_key_error(key: SamlIdpKey) -> str {
+    if key.kind == "rsa" {
+        return rsa_key_error(key.rsa_modulus, key.rsa_exponent)
+    }
+    if key.kind == "ecdsa-p256" || key.kind == "ecdsa-p384" {
+        let size = if key.kind == "ecdsa-p256" { 32 } else { 48 }
+        if key.ec_x.len() != size || key.ec_y.len() != size {
+            return "saml: EC public key coordinate length is refused"
+        }
+        if !ec_point_on_curve(key.kind, key.ec_x, key.ec_y) {
+            return "saml: EC public key is not on the curve"
+        }
+        return ""
+    }
+    "saml: IdP key kind is refused"
+}
+
+pub fn saml_idp_key_rsa(modulus_b64: str, exponent_b64: str) -> Result<SamlIdpKey, str> {
+    let n_r = b64_decode(xml_strip_ws(modulus_b64))
+    let modulus = match n_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: RSA modulus is not base64"),
+    }
+    let e_r = b64_decode(xml_strip_ws(exponent_b64))
+    let exponent = match e_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: RSA exponent is not base64"),
+    }
+    let key = SamlIdpKey {
+        kind: "rsa",
+        rsa_modulus: strip_leading_zeros(modulus),
+        rsa_exponent: strip_leading_zeros(exponent),
+        ec_x: Vec.new<u8>(),
+        ec_y: Vec.new<u8>(),
+    }
+    let e = saml_idp_key_error(key)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(key)
+}
+
+priv fn saml_idp_key_ec(kind: str, x_b64: str, y_b64: str) -> Result<SamlIdpKey, str> {
+    let x_r = b64_decode(xml_strip_ws(x_b64))
+    let x = match x_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: EC x coordinate is not base64"),
+    }
+    let y_r = b64_decode(xml_strip_ws(y_b64))
+    let y = match y_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: EC y coordinate is not base64"),
+    }
+    let key = SamlIdpKey {
+        kind: kind.clone(),
+        rsa_modulus: Vec.new<u8>(),
+        rsa_exponent: Vec.new<u8>(),
+        ec_x: x,
+        ec_y: y,
+    }
+    let e = saml_idp_key_error(key)
+    if !e.is_empty() { return .Err(e) }
+    .Ok(key)
+}
+
+pub fn saml_idp_key_ec_p256(x_b64: str, y_b64: str) -> Result<SamlIdpKey, str> {
+    saml_idp_key_ec("ecdsa-p256", x_b64, y_b64)
+}
+
+pub fn saml_idp_key_ec_p384(x_b64: str, y_b64: str) -> Result<SamlIdpKey, str> {
+    saml_idp_key_ec("ecdsa-p384", x_b64, y_b64)
+}
+
+// ---------- minimal DER reader (pinned key material only) ----------
+
+priv struct DerTlv {
+    start: u64
+    tag: u8
+    content_start: u64
+    content_len: u64
+    next_pos: u64
+}
+
+// One definite-length TLV with a single-byte tag. Indefinite
+// lengths, multi-byte tags, and non-minimal long-form lengths
+// are refused: pinned key material has one canonical encoding.
+priv fn der_read(bs: Vec<u8>, pos: u64) -> Result<DerTlv, str> {
+    if pos + 2 > bs.len() { return .Err("der: truncated") }
+    let tag = bs[pos]
+    if tag & 31 == 31 { return .Err("der: multi-byte tag is refused") }
+    let first_len = bs[pos + 1].to_u64()
+    let header: u64 = 2
+    let content_len: u64 = 0
+    if first_len < 128 {
+        content_len = first_len
+    } else {
+        let len_bytes = first_len & 127
+        if len_bytes == 0 || len_bytes > 2 {
+            return .Err("der: length form is refused")
+        }
+        if pos + 2 + len_bytes > bs.len() {
+            return .Err("der: truncated length")
+        }
+        if bs[pos + 2] == 0 {
+            return .Err("der: non-minimal length is refused")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= len_bytes { break }
+            content_len = content_len * 256 + bs[pos + 2 + i].to_u64()
+            i = i + 1
+        }
+        if content_len < 128 {
+            return .Err("der: non-minimal length is refused")
+        }
+        header = 2 + len_bytes
+    }
+    if pos + header + content_len > bs.len() {
+        return .Err("der: content overruns input")
+    }
+    .Ok(DerTlv {
+        start: pos,
+        tag: tag,
+        content_start: pos + header,
+        content_len: content_len,
+        next_pos: pos + header + content_len,
+    })
+}
+
+priv fn der_children(bs: Vec<u8>, tlv: DerTlv) -> Result<Vec<DerTlv>, str> {
+    let out = Vec.new<DerTlv>()
+    let pos = tlv.content_start
+    let end = tlv.content_start + tlv.content_len
+    loop {
+        if pos >= end { break }
+        if out.len() >= 32 { return .Err("der: too many elements") }
+        let child_r = der_read(bs, pos)
+        let child = match child_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        pos = child.next_pos
+        out.push(child)
+    }
+    if pos != end { return .Err("der: element overruns parent") }
+    .Ok(out)
+}
+
+priv fn der_content(bs: Vec<u8>, tlv: DerTlv) -> Vec<u8> {
+    bytes_slice(bs, tlv.content_start, tlv.content_start + tlv.content_len)
+}
+
+priv fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+priv fn hex_bytes(hex: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i + 1 >= hex.len() { break }
+        let hi = hex_val(hex.byte(i))
+        let lo = hex_val(hex.byte(i + 1))
+        out.push((hi * 16 + lo).to_u8())
+        i = i + 2
+    }
+    out
+}
+
+// OID content bytes (without tag/length).
+priv fn oid_rsa_encryption() -> Vec<u8> { hex_bytes("2a864886f70d010101") }
+priv fn oid_ec_public_key() -> Vec<u8> { hex_bytes("2a8648ce3d0201") }
+priv fn oid_curve_p256() -> Vec<u8> { hex_bytes("2a8648ce3d030107") }
+priv fn oid_curve_p384() -> Vec<u8> { hex_bytes("2b81040022") }
+
+// SubjectPublicKeyInfo ::= SEQUENCE { algorithm, BIT STRING }.
+// RSA and EC (P-256/P-384, uncompressed point) only; every
+// other algorithm or curve is refused by name.
+priv fn saml_idp_key_from_spki_der(der: Vec<u8>) -> Result<SamlIdpKey, str> {
+    if der.is_empty() || der.len() > 8192 {
+        return .Err("saml: pinned key size is out of range")
+    }
+    let top_r = der_read(der, 0)
+    let top = match top_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if top.tag != 48 || top.next_pos != der.len() {
+        return .Err("saml: SubjectPublicKeyInfo shape is refused")
+    }
+    let parts_r = der_children(der, top)
+    let parts = match parts_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if parts.len() != 2 || parts[0].tag != 48 || parts[1].tag != 3 {
+        return .Err("saml: SubjectPublicKeyInfo shape is refused")
+    }
+    let alg_r = der_children(der, parts[0])
+    let alg = match alg_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if alg.is_empty() || alg.len() > 2 || alg[0].tag != 6 {
+        return .Err("saml: key algorithm shape is refused")
+    }
+    let oid = der_content(der, alg[0])
+    let bit_string = der_content(der, parts[1])
+    if bit_string.is_empty() || bit_string[0] != 0 {
+        return .Err("saml: public key BIT STRING is refused")
+    }
+    let key_bytes = bytes_slice(bit_string, 1, bit_string.len())
+    if bytes_equal(oid, oid_rsa_encryption()) {
+        if alg.len() != 2 || alg[1].tag != 5 || alg[1].content_len != 0 {
+            return .Err("saml: RSA algorithm parameters are refused")
+        }
+        let seq_r = der_read(key_bytes, 0)
+        let seq = match seq_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if seq.tag != 48 || seq.next_pos != key_bytes.len() {
+            return .Err("saml: RSA public key shape is refused")
+        }
+        let ints_r = der_children(key_bytes, seq)
+        let ints = match ints_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if ints.len() != 2 || ints[0].tag != 2 || ints[1].tag != 2 {
+            return .Err("saml: RSA public key shape is refused")
+        }
+        let modulus = der_content(key_bytes, ints[0])
+        let exponent = der_content(key_bytes, ints[1])
+        // DER INTEGERs are signed: a leading 0x00 is the sign
+        // pad, a set top bit without it is a negative number.
+        if modulus.is_empty() || exponent.is_empty()
+            || modulus[0] >= 128 || exponent[0] >= 128 {
+            return .Err("saml: RSA public key integer is refused")
+        }
+        let key = SamlIdpKey {
+            kind: "rsa",
+            rsa_modulus: strip_leading_zeros(modulus),
+            rsa_exponent: strip_leading_zeros(exponent),
+            ec_x: Vec.new<u8>(),
+            ec_y: Vec.new<u8>(),
+        }
+        let e = saml_idp_key_error(key)
+        if !e.is_empty() { return .Err(e) }
+        return .Ok(key)
+    }
+    if bytes_equal(oid, oid_ec_public_key()) {
+        if alg.len() != 2 || alg[1].tag != 6 {
+            return .Err("saml: EC curve parameters are refused")
+        }
+        let curve_oid = der_content(der, alg[1])
+        let kind = ""
+        let size: u64 = 0
+        if bytes_equal(curve_oid, oid_curve_p256()) {
+            kind = "ecdsa-p256"
+            size = 32
+        } else if bytes_equal(curve_oid, oid_curve_p384()) {
+            kind = "ecdsa-p384"
+            size = 48
+        } else {
+            return .Err("saml: EC curve is refused")
+        }
+        if key_bytes.len() != 1 + 2 * size || key_bytes[0] != 4 {
+            return .Err("saml: EC point form is refused")
+        }
+        let key = SamlIdpKey {
+            kind: kind,
+            rsa_modulus: Vec.new<u8>(),
+            rsa_exponent: Vec.new<u8>(),
+            ec_x: bytes_slice(key_bytes, 1, 1 + size),
+            ec_y: bytes_slice(key_bytes, 1 + size, 1 + 2 * size),
+        }
+        let e = saml_idp_key_error(key)
+        if !e.is_empty() { return .Err(e) }
+        return .Ok(key)
+    }
+    .Err("saml: pinned key algorithm is refused")
+}
+
+pub fn saml_idp_key_from_spki_b64(spki_b64: str) -> Result<SamlIdpKey, str> {
+    let der_r = b64_decode(xml_strip_ws(spki_b64))
+    let der = match der_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: pinned key is not base64"),
+    }
+    saml_idp_key_from_spki_der(der)
+}
+
+// Extracts the key from a pinned X.509 certificate (the form
+// IdP metadata carries). No chain, expiry, or name validation:
+// the caller pins this exact certificate as the trust anchor,
+// so those checks would add no trust; rotation and expiry
+// policy stay with the caller. Only the TBSCertificate walk to
+// subjectPublicKeyInfo is performed, strictly.
+pub fn saml_idp_key_from_certificate_b64(cert_b64: str) -> Result<SamlIdpKey, str> {
+    let der_r = b64_decode(xml_strip_ws(cert_b64))
+    let der = match der_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: pinned certificate is not base64"),
+    }
+    if der.is_empty() || der.len() > 16384 {
+        return .Err("saml: pinned certificate size is out of range")
+    }
+    let top_r = der_read(der, 0)
+    let top = match top_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if top.tag != 48 || top.next_pos != der.len() {
+        return .Err("saml: certificate shape is refused")
+    }
+    let cert_parts_r = der_children(der, top)
+    let cert_parts = match cert_parts_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    if cert_parts.len() != 3 || cert_parts[0].tag != 48 {
+        return .Err("saml: certificate shape is refused")
+    }
+    let tbs_r = der_children(der, cert_parts[0])
+    let tbs = match tbs_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    // [0] version (optional), serial, signature, issuer,
+    // validity, subject, subjectPublicKeyInfo, ...
+    let idx: u64 = 0
+    if !tbs.is_empty() && tbs[0].tag == 160 { idx = 1 }
+    if tbs.len() < idx + 6 {
+        return .Err("saml: certificate shape is refused")
+    }
+    let spki = tbs[idx + 5]
+    if spki.tag != 48 {
+        return .Err("saml: certificate public key shape is refused")
+    }
+    saml_idp_key_from_spki_der(bytes_slice(der, spki.start, spki.next_pos))
+}
+
+// ---------- bignum (little-endian u32 limbs) + Montgomery ----------
+//
+// Limb products fit u64 exactly: (2^32-1)^2 + 2*(2^32-1) is
+// 2^64-1, so no intermediate overflows Blood's trapping
+// arithmetic. Values in Montgomery form are always kept at the
+// modulus limb count and below the modulus.
+
+priv fn bn_zeros(limbs: u64) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i: u64 = 0
+    loop {
+        if i >= limbs { break }
+        out.push(0)
+        i = i + 1
+    }
+    out
+}
+
+priv fn bn_from_bytes(bs: Vec<u8>, limbs: u64) -> Vec<u32> {
+    let out = bn_zeros(limbs)
+    let i: u64 = 0
+    loop {
+        if i >= bs.len() { break }
+        let byte_from_end = bs.len() - 1 - i
+        let limb = i / 4
+        if limb < limbs {
+            let shift = (i % 4) * 8
+            out[limb] = out[limb]
+                | (bs[byte_from_end].to_u32() << shift.to_u32())
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn bn_to_bytes(a: Vec<u32>, len: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= len { break }
+        let from_end = len - 1 - i
+        let limb = from_end / 4
+        let shift = (from_end % 4) * 8
+        let v = if limb < a.len() {
+            (a[limb] >> shift.to_u32()) & 255
+        } else {
+            0
+        }
+        out.push(v.to_u8())
+        i = i + 1
+    }
+    out
+}
+
+priv fn bn_cmp(a: Vec<u32>, b: Vec<u32>) -> i64 {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let i = n
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        let av = if i < a.len() { a[i] } else { 0 }
+        let bv = if i < b.len() { b[i] } else { 0 }
+        if av > bv { return 1 }
+        if av < bv { return -1 }
+    }
+    0
+}
+
+priv fn bn_is_zero(a: Vec<u32>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        if a[i] != 0 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// (a + b) mod m, all at m's limb count, a,b < m.
+priv fn bn_add_mod(a: Vec<u32>, b: Vec<u32>, m: Vec<u32>) -> Vec<u32> {
+    let out = bn_zeros(m.len())
+    let carry: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= m.len() { break }
+        let s = a[i].to_u64() + b[i].to_u64() + carry
+        out[i] = (s & 4294967295).to_u32()
+        carry = s >> 32
+        i = i + 1
+    }
+    if carry != 0 || bn_cmp(out, m) >= 0 {
+        return bn_sub_raw(out, m)
+    }
+    out
+}
+
+// a - b at a's limb count; caller guarantees a >= b, or accepts
+// the wrapped result for the conditional-subtract idiom below
+// only when a >= b.
+priv fn bn_sub_raw(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out = bn_zeros(a.len())
+    let borrow: i64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        let bv = if i < b.len() { b[i].to_i64() } else { 0 }
+        let d = a[i].to_i64() - bv - borrow
+        if d < 0 {
+            out[i] = (d + 4294967296).to_u32()
+            borrow = 1
+        } else {
+            out[i] = d.to_u32()
+            borrow = 0
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn bn_add_raw(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out = bn_zeros(a.len())
+    let carry: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        let bv = if i < b.len() { b[i].to_u64() } else { 0 }
+        let s = a[i].to_u64() + bv + carry
+        out[i] = (s & 4294967295).to_u32()
+        carry = s >> 32
+        i = i + 1
+    }
+    out
+}
+
+// (a - b) mod m, a,b < m. The wrapped a-b plus m lands back in
+// [0, m) because the 2^(32*limbs) wrap cancels.
+priv fn bn_sub_mod(a: Vec<u32>, b: Vec<u32>, m: Vec<u32>) -> Vec<u32> {
+    if bn_cmp(a, b) >= 0 { return bn_sub_raw(a, b) }
+    bn_add_raw(bn_sub_raw(a, b), m)
+}
+
+priv struct MontCtx {
+    n: Vec<u32>
+    limbs: u64
+    n0inv: u32
+    r2: Vec<u32>
+}
+
+priv fn mont_new(modulus: Vec<u8>) -> MontCtx {
+    let stripped = strip_leading_zeros(modulus)
+    let bits = (stripped.len() - 1) * 8 + byte_bitlen(stripped[0])
+    let limbs = (bits + 31) / 32
+    let n = bn_from_bytes(stripped, limbs)
+    // n0inv = -n0^-1 mod 2^32 by Newton iteration.
+    let inv: u64 = 1
+    let n0 = n[0].to_u64()
+    let step: u64 = 0
+    loop {
+        if step >= 5 { break }
+        inv = (inv * ((2 + 4294967296 - (n0 * inv & 4294967295)) & 4294967295)) & 4294967295
+        step = step + 1
+    }
+    let n0inv = ((4294967296 - inv) & 4294967295).to_u32()
+    // r2 = 2^(64*limbs) mod n by repeated doubling.
+    let r2 = bn_zeros(limbs)
+    r2[0] = 1
+    let doublings = 64 * limbs
+    let i: u64 = 0
+    loop {
+        if i >= doublings { break }
+        r2 = bn_add_mod(r2, r2, n)
+        i = i + 1
+    }
+    MontCtx { n: n, limbs: limbs, n0inv: n0inv, r2: r2 }
+}
+
+// Montgomery product a*b*R^-1 mod n (CIOS), a,b < n.
+priv fn mont_mul(ctx: MontCtx, a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let s = ctx.limbs
+    let t = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= s + 2 { break }
+        t.push(0)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= s { break }
+        let carry: u64 = 0
+        let j: u64 = 0
+        loop {
+            if j >= s { break }
+            let sum = t[j] + a[j].to_u64() * b[i].to_u64() + carry
+            t[j] = sum & 4294967295
+            carry = sum >> 32
+            j = j + 1
+        }
+        let sum = t[s] + carry
+        t[s] = sum & 4294967295
+        t[s + 1] = t[s + 1] + (sum >> 32)
+        let m = (t[0] * ctx.n0inv.to_u64()) & 4294967295
+        carry = 0
+        j = 0
+        loop {
+            if j >= s { break }
+            let sum2 = t[j] + m * ctx.n[j].to_u64() + carry
+            t[j] = sum2 & 4294967295
+            carry = sum2 >> 32
+            j = j + 1
+        }
+        let sum3 = t[s] + carry
+        t[s] = sum3 & 4294967295
+        t[s + 1] = t[s + 1] + (sum3 >> 32)
+        j = 0
+        loop {
+            if j >= s + 1 { break }
+            t[j] = t[j + 1]
+            j = j + 1
+        }
+        t[s + 1] = 0
+        i = i + 1
+    }
+    let out = bn_zeros(s)
+    i = 0
+    loop {
+        if i >= s { break }
+        out[i] = t[i].to_u32()
+        i = i + 1
+    }
+    // Result is below 2n but may occupy the extra limb t[s];
+    // the wrapped subtraction yields the right value either way.
+    if t[s] != 0 || bn_cmp(out, ctx.n) >= 0 {
+        return bn_sub_raw(out, ctx.n)
+    }
+    out
+}
+
+priv fn mont_to(ctx: MontCtx, a: Vec<u32>) -> Vec<u32> {
+    mont_mul(ctx, a, ctx.r2)
+}
+
+priv fn mont_from(ctx: MontCtx, a: Vec<u32>) -> Vec<u32> {
+    let one = bn_zeros(ctx.limbs)
+    one[0] = 1
+    mont_mul(ctx, a, one)
+}
+
+// base^exp with base and result in Montgomery form; exp is
+// big-endian bytes.
+priv fn mont_pow(ctx: MontCtx, base: Vec<u32>, exp: Vec<u8>) -> Vec<u32> {
+    let result = bn_zeros(ctx.limbs)
+    result[0] = 1
+    result = mont_to(ctx, result)
+    let started = false
+    let i: u64 = 0
+    loop {
+        if i >= exp.len() { break }
+        let bit: i64 = 7
+        loop {
+            if bit < 0 { break }
+            let set = (exp[i].to_u64() >> bit.to_u64()) & 1 == 1
+            if started || set {
+                if started {
+                    result = mont_mul(ctx, result, result)
+                }
+                started = true
+                if set {
+                    result = mont_mul(ctx, result, base)
+                }
+            }
+            bit = bit - 1
+        }
+        i = i + 1
+    }
+    result
+}
+
+// ---------- hashes ----------
+
+priv fn hash_bytes(alg: str, data: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if alg == "sha256" {
+        for b in std.crypto.sha256(data) { out.push(b) }
+    } else if alg == "sha384" {
+        for b in std.crypto.sha384(data) { out.push(b) }
+    } else {
+        for b in std.crypto.sha512(data) { out.push(b) }
+    }
+    out
+}
+
+priv fn ct_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        diff = diff | (a[i] ^ b[i])
+        i = i + 1
+    }
+    diff == 0
+}
+
+// ---------- RSA PKCS#1 v1.5 verify ----------
+
+priv fn digest_info_prefix(alg: str) -> Vec<u8> {
+    if alg == "sha256" {
+        return hex_bytes("3031300d060960864801650304020105000420")
+    }
+    if alg == "sha384" {
+        return hex_bytes("3041300d060960864801650304020205000430")
+    }
+    hex_bytes("3051300d060960864801650304020305000440")
+}
+
+// Strict EMSA-PKCS1-v1_5: the expected encoded message is
+// built here and compared whole, so no padding parse exists to
+// be lenient with (no Bleichenbacher surface).
+priv fn rsa_verify(key: SamlIdpKey, alg: str, signed: Vec<u8>, signature: Vec<u8>) -> bool {
+    let modulus = strip_leading_zeros(key.rsa_modulus)
+    let k = modulus.len()
+    if signature.len() != k { return false }
+    let ctx = mont_new(modulus)
+    let s = bn_from_bytes(signature, ctx.limbs)
+    if bn_cmp(s, ctx.n) >= 0 { return false }
+    let m = mont_from(ctx, mont_pow(ctx, mont_to(ctx, s),
+        strip_leading_zeros(key.rsa_exponent)))
+    let em = bn_to_bytes(m, k)
+    let digest = hash_bytes(alg, signed)
+    let prefix = digest_info_prefix(alg)
+    let t_len = prefix.len() + digest.len()
+    if k < t_len + 11 { return false }
+    let expected = Vec.new<u8>()
+    expected.push(0)
+    expected.push(1)
+    let i: u64 = 0
+    loop {
+        if i >= k - t_len - 3 { break }
+        expected.push(255)
+        i = i + 1
+    }
+    expected.push(0)
+    for b in prefix { expected.push(b) }
+    for b in digest { expected.push(b) }
+    ct_bytes_equal(em, expected)
+}
+
+// ---------- ECDSA P-256 / P-384 verify ----------
+
+priv struct EcCurve {
+    size: u64
+    p: Vec<u8>
+    b: Vec<u8>
+    gx: Vec<u8>
+    gy: Vec<u8>
+    n: Vec<u8>
+}
+
+priv fn ec_curve(kind: str) -> EcCurve {
+    if kind == "ecdsa-p384" {
+        return EcCurve {
+            size: 48,
+            p: hex_bytes("fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"),
+            b: hex_bytes("b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"),
+            gx: hex_bytes("aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"),
+            gy: hex_bytes("3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"),
+            n: hex_bytes("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"),
+        }
+    }
+    EcCurve {
+        size: 32,
+        p: hex_bytes("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+        b: hex_bytes("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"),
+        gx: hex_bytes("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+        gy: hex_bytes("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+        n: hex_bytes("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+    }
+}
+
+priv struct EcPoint {
+    x: Vec<u32>
+    y: Vec<u32>
+    z: Vec<u32>
+}
+
+priv fn ec_infinity(ctx: MontCtx) -> EcPoint {
+    let one = bn_zeros(ctx.limbs)
+    one[0] = 1
+    EcPoint {
+        x: mont_to(ctx, one),
+        y: mont_to(ctx, one),
+        z: bn_zeros(ctx.limbs),
+    }
+}
+
+// Jacobian doubling for a = -3 curves (both NIST curves here).
+priv fn ec_double(ctx: MontCtx, pt: EcPoint) -> EcPoint {
+    if bn_is_zero(pt.z) || bn_is_zero(pt.y) {
+        return ec_infinity(ctx)
+    }
+    let m = ctx.n
+    let yy = mont_mul(ctx, pt.y, pt.y)
+    let yyyy = mont_mul(ctx, yy, yy)
+    let zz = mont_mul(ctx, pt.z, pt.z)
+    // S = 4*X*YY
+    let s = mont_mul(ctx, pt.x, yy)
+    s = bn_add_mod(s, s, m)
+    s = bn_add_mod(s, s, m)
+    // M = 3*(X - ZZ)*(X + ZZ)
+    let mm = mont_mul(ctx,
+        bn_sub_mod(pt.x, zz, m), bn_add_mod(pt.x, zz, m))
+    mm = bn_add_mod(bn_add_mod(mm, mm, m), mm, m)
+    // X' = M^2 - 2S
+    let x3 = bn_sub_mod(mont_mul(ctx, mm, mm),
+        bn_add_mod(s, s, m), m)
+    // Y' = M*(S - X') - 8*YYYY
+    let yyyy8 = bn_add_mod(yyyy, yyyy, m)
+    yyyy8 = bn_add_mod(yyyy8, yyyy8, m)
+    yyyy8 = bn_add_mod(yyyy8, yyyy8, m)
+    let y3 = bn_sub_mod(
+        mont_mul(ctx, mm, bn_sub_mod(s, x3, m)), yyyy8, m)
+    // Z' = 2*Y*Z
+    let z3 = mont_mul(ctx, pt.y, pt.z)
+    z3 = bn_add_mod(z3, z3, m)
+    EcPoint { x: x3, y: y3, z: z3 }
+}
+
+priv fn ec_add(ctx: MontCtx, p1: EcPoint, p2: EcPoint) -> EcPoint {
+    if bn_is_zero(p1.z) { return p2.clone() }
+    if bn_is_zero(p2.z) { return p1.clone() }
+    let m = ctx.n
+    let z1z1 = mont_mul(ctx, p1.z, p1.z)
+    let z2z2 = mont_mul(ctx, p2.z, p2.z)
+    let u1 = mont_mul(ctx, p1.x, z2z2)
+    let u2 = mont_mul(ctx, p2.x, z1z1)
+    let s1 = mont_mul(ctx, mont_mul(ctx, p1.y, p2.z), z2z2)
+    let s2 = mont_mul(ctx, mont_mul(ctx, p2.y, p1.z), z1z1)
+    if bn_cmp(u1, u2) == 0 {
+        if bn_cmp(s1, s2) != 0 {
+            return ec_infinity(ctx)
+        }
+        return ec_double(ctx, p1)
+    }
+    let h = bn_sub_mod(u2, u1, m)
+    let h2 = bn_add_mod(h, h, m)
+    let i = mont_mul(ctx, h2, h2)
+    let j = mont_mul(ctx, h, i)
+    let r = bn_sub_mod(s2, s1, m)
+    r = bn_add_mod(r, r, m)
+    let v = mont_mul(ctx, u1, i)
+    let x3 = bn_sub_mod(
+        bn_sub_mod(mont_mul(ctx, r, r), j, m),
+        bn_add_mod(v, v, m), m)
+    let y3 = bn_sub_mod(
+        mont_mul(ctx, r, bn_sub_mod(v, x3, m)),
+        bn_add_mod(mont_mul(ctx, s1, j), mont_mul(ctx, s1, j), m), m)
+    let zsum = bn_add_mod(p1.z, p2.z, m)
+    let z3 = mont_mul(ctx,
+        bn_sub_mod(bn_sub_mod(mont_mul(ctx, zsum, zsum), z1z1, m),
+            z2z2, m),
+        h)
+    EcPoint { x: x3, y: y3, z: z3 }
+}
+
+priv fn ec_scalar_mul(ctx: MontCtx, pt: EcPoint, scalar: Vec<u8>) -> EcPoint {
+    let result = ec_infinity(ctx)
+    let i: u64 = 0
+    loop {
+        if i >= scalar.len() { break }
+        let bit: i64 = 7
+        loop {
+            if bit < 0 { break }
+            result = ec_double(ctx, result)
+            if (scalar[i].to_u64() >> bit.to_u64()) & 1 == 1 {
+                result = ec_add(ctx, result, pt)
+            }
+            bit = bit - 1
+        }
+        i = i + 1
+    }
+    result
+}
+
+priv fn ec_affine(ctx: MontCtx, curve: EcCurve, x_bytes: Vec<u8>, y_bytes: Vec<u8>) -> EcPoint {
+    let one = bn_zeros(ctx.limbs)
+    one[0] = 1
+    EcPoint {
+        x: mont_to(ctx, bn_from_bytes(x_bytes, ctx.limbs)),
+        y: mont_to(ctx, bn_from_bytes(y_bytes, ctx.limbs)),
+        z: mont_to(ctx, one),
+    }
+}
+
+// y^2 == x^3 - 3x + b (mod p), coordinates below p, not the
+// point at infinity (affine form cannot name it).
+priv fn ec_point_on_curve(kind: str, x_bytes: Vec<u8>, y_bytes: Vec<u8>) -> bool {
+    let curve = ec_curve(kind)
+    if x_bytes.len() != curve.size || y_bytes.len() != curve.size {
+        return false
+    }
+    let ctx = mont_new(curve.p)
+    let x = bn_from_bytes(x_bytes, ctx.limbs)
+    let y = bn_from_bytes(y_bytes, ctx.limbs)
+    if bn_cmp(x, ctx.n) >= 0 || bn_cmp(y, ctx.n) >= 0 {
+        return false
+    }
+    let xm = mont_to(ctx, x)
+    let ym = mont_to(ctx, y)
+    let lhs = mont_mul(ctx, ym, ym)
+    let x3 = mont_mul(ctx, mont_mul(ctx, xm, xm), xm)
+    let three_x = bn_add_mod(bn_add_mod(xm, xm, ctx.n), xm, ctx.n)
+    let rhs = bn_add_mod(bn_sub_mod(x3, three_x, ctx.n),
+        mont_to(ctx, bn_from_bytes(curve.b, ctx.limbs)), ctx.n)
+    bn_cmp(lhs, rhs) == 0
+}
+
+priv fn bn_minus_two(bs: Vec<u8>) -> Vec<u8> {
+    let out = bs.clone()
+    let i = out.len()
+    let borrow: i64 = 2
+    loop {
+        if i == 0 || borrow == 0 { break }
+        i = i - 1
+        let d = out[i].to_i64() - borrow
+        if d < 0 {
+            out[i] = (d + 256).to_u8()
+            borrow = 1
+        } else {
+            out[i] = d.to_u8()
+            borrow = 0
+        }
+    }
+    out
+}
+
+// XMLDSig ECDSA signature value is raw r || s, each padded to
+// the curve size. Hash truncation follows FIPS 186-4: the
+// leftmost curve-bitlen bits of the digest.
+priv fn ecdsa_verify(key: SamlIdpKey, alg: str, signed: Vec<u8>, signature: Vec<u8>) -> bool {
+    let curve = ec_curve(key.kind)
+    if signature.len() != 2 * curve.size { return false }
+    let r_bytes = bytes_slice(signature, 0, curve.size)
+    let s_bytes = bytes_slice(signature, curve.size, 2 * curve.size)
+    let n_ctx = mont_new(curve.n)
+    let r = bn_from_bytes(r_bytes, n_ctx.limbs)
+    let s = bn_from_bytes(s_bytes, n_ctx.limbs)
+    if bn_is_zero(r) || bn_is_zero(s)
+        || bn_cmp(r, n_ctx.n) >= 0 || bn_cmp(s, n_ctx.n) >= 0 {
+        return false
+    }
+    let digest = hash_bytes(alg, signed)
+    let e_bytes = if digest.len() > curve.size {
+        bytes_slice(digest, 0, curve.size)
+    } else {
+        digest
+    }
+    let e = bn_from_bytes(e_bytes, n_ctx.limbs)
+    // w = s^-1 mod n (n is prime; Fermat via Montgomery pow).
+    let w = mont_from(n_ctx, mont_pow(n_ctx,
+        mont_to(n_ctx, s), bn_minus_two(curve.n)))
+    let u1 = mont_from(n_ctx, mont_mul(n_ctx,
+        mont_to(n_ctx, e), mont_to(n_ctx, w)))
+    let u2 = mont_from(n_ctx, mont_mul(n_ctx,
+        mont_to(n_ctx, r), mont_to(n_ctx, w)))
+    let ctx = mont_new(curve.p)
+    let g = ec_affine(ctx, curve, curve.gx, curve.gy)
+    let q = ec_affine(ctx, curve, key.ec_x, key.ec_y)
+    let pt = ec_add(ctx,
+        ec_scalar_mul(ctx, g, bn_to_bytes(u1, curve.size)),
+        ec_scalar_mul(ctx, q, bn_to_bytes(u2, curve.size)))
+    if bn_is_zero(pt.z) { return false }
+    // x_affine = X / Z^2 mod p, via Z^-1 = Z^(p-2).
+    let z_inv = mont_pow(ctx, pt.z, bn_minus_two(curve.p))
+    let x_aff = mont_from(ctx, mont_mul(ctx, pt.x,
+        mont_mul(ctx, z_inv, z_inv)))
+    // x mod n: p < 2n on both curves, one conditional subtract.
+    let x_mod = if bn_cmp(x_aff, n_ctx.n) >= 0 {
+        bn_sub_raw(x_aff, n_ctx.n)
+    } else {
+        x_aff
+    }
+    bn_cmp(x_mod, r) == 0
+}
+
+// ---------- exclusive canonicalization (xml-exc-c14n) ----------
+//
+// Apex-subtree canonicalization over the strict parser's tree:
+// only visibly utilized namespaces (element/attribute prefixes
+// plus the InclusiveNamespaces list) are rendered, attributes
+// sort by namespace URI then local name, empty elements get a
+// separate end tag, and text/attribute escaping follows
+// Canonical XML. Comments and processing instructions cannot
+// occur (the parser refuses them), so the without-comments
+// form is the only form. Ancestor xml:lang/xml:space are not
+// inherited at the apex, per exclusive c14n.
+
+priv struct NsBinding {
+    prefix: str
+    uri: str
+}
+
+priv fn ns_lookup(bindings: Vec<NsBinding>, prefix: str) -> Option<str> {
+    let i = bindings.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if bindings[i].prefix == prefix {
+            return .Some(bindings[i].uri.clone())
+        }
+    }
+    .None
+}
+
+priv fn ns_decls_of(node: XmlNode) -> Vec<NsBinding> {
+    let out = Vec.new<NsBinding>()
+    let i: u64 = 0
+    loop {
+        if i >= node.attr_keys.len() { break }
+        let key = node.attr_keys[i]
+        if key == "xmlns" {
+            out.push(NsBinding { prefix: "", uri: node.attr_values[i].clone() })
+        } else if key.starts_with("xmlns:") {
+            out.push(NsBinding {
+                prefix: key[6..key.len()].clone(),
+                uri: node.attr_values[i].clone(),
+            })
+        }
+        i = i + 1
+    }
+    out
+}
+
+priv fn push_str_bytes(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        out.push(s.byte(i))
+        i = i + 1
+    }
+}
+
+priv fn c14n_escape_text(mut out: Vec<u8>, text: str) {
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 38 { push_str_bytes(mut out, "&amp;") }
+        else if b == 60 { push_str_bytes(mut out, "&lt;") }
+        else if b == 62 { push_str_bytes(mut out, "&gt;") }
+        else if b == 13 { push_str_bytes(mut out, "&#xD;") }
+        else { out.push(b) }
+        i = i + 1
+    }
+}
+
+priv fn c14n_escape_attr(mut out: Vec<u8>, value: str) {
+    let i: u64 = 0
+    loop {
+        if i >= value.len() { break }
+        let b = value.byte(i)
+        if b == 38 { push_str_bytes(mut out, "&amp;") }
+        else if b == 60 { push_str_bytes(mut out, "&lt;") }
+        else if b == 34 { push_str_bytes(mut out, "&quot;") }
+        else if b == 9 { push_str_bytes(mut out, "&#x9;") }
+        else if b == 10 { push_str_bytes(mut out, "&#xA;") }
+        else if b == 13 { push_str_bytes(mut out, "&#xD;") }
+        else { out.push(b) }
+        i = i + 1
+    }
+}
+
+priv fn str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+        i = i + 1
+    }
+    a.len() < b.len()
+}
+
+// exclude_child >= 0 drops that direct child element (the
+// enveloped Signature); its surrounding text segments remain,
+// concatenated in place, exactly as removing the element node
+// from the tree would leave them.
+priv fn c14n_element(node: XmlNode, in_scope: Vec<NsBinding>, rendered: Vec<NsBinding>, inclusive: Vec<str>, exclude_child: i64, mut out: Vec<u8>) -> Result<(), str> {
+    if out.len() > 524288 {
+        return .Err("saml: canonicalized form is too large")
+    }
+    if node.text_segments.len() != node.children.len() + 1 {
+        return .Err("saml: xml tree lacks ordered text segments")
+    }
+    let scope = in_scope.clone()
+    for decl in ns_decls_of(node) { scope.push(decl.clone()) }
+    // Visibly utilized prefixes.
+    let utilized = Vec.new<str>()
+    let elem_prefix = xml_qname_prefix(node.qname)
+    let render_empty_default = false
+    if elem_prefix.is_empty() {
+        let default_uri = ns_lookup(scope, "") ?? ""
+        if !default_uri.is_empty() {
+            utilized.push("")
+        } else if !(ns_lookup(rendered, "") is .None)
+            && (ns_lookup(rendered, "") ?? "") != "" {
+            render_empty_default = true
+        }
+    } else if elem_prefix != "xml" {
+        utilized.push(elem_prefix)
+    }
+    let ai: u64 = 0
+    loop {
+        if ai >= node.attr_keys.len() { break }
+        let key = node.attr_keys[ai]
+        if key != "xmlns" && !key.starts_with("xmlns:") {
+            let p = xml_qname_prefix(key)
+            if !p.is_empty() && p != "xml" && !utilized.contains(p) {
+                utilized.push(p)
+            }
+        }
+        ai = ai + 1
+    }
+    let ii: u64 = 0
+    loop {
+        if ii >= inclusive.len() { break }
+        let token = inclusive[ii]
+        let p = if token == "#default" { "" } else { token.clone() }
+        if p != "xml" && !utilized.contains(p)
+            && !(ns_lookup(scope, p) is .None)
+            && (ns_lookup(scope, p) ?? "") != "" {
+            utilized.push(p)
+        }
+        ii = ii + 1
+    }
+    // Namespace nodes to render: utilized and not already
+    // rendered with the same URI by a canonicalization ancestor.
+    let to_render = Vec.new<NsBinding>()
+    if render_empty_default {
+        to_render.push(NsBinding { prefix: "", uri: "" })
+    }
+    let ui: u64 = 0
+    loop {
+        if ui >= utilized.len() { break }
+        let p = utilized[ui]
+        let uri = ns_lookup(scope, p) ?? ""
+        if uri.is_empty() {
+            return .Err("saml: utilized namespace prefix is unbound")
+        }
+        let already = ns_lookup(rendered, p)
+        if already is .None || (already ?? "") != uri {
+            to_render.push(NsBinding { prefix: p.clone(), uri: uri })
+        }
+        ui = ui + 1
+    }
+    // Sort: default namespace first, then prefix lexicographic.
+    let si: u64 = 0
+    loop {
+        if si >= to_render.len() { break }
+        let sj = si + 1
+        loop {
+            if sj >= to_render.len() { break }
+            let a = to_render[si].prefix
+            let b = to_render[sj].prefix
+            let swap = if a.is_empty() {
+                false
+            } else if b.is_empty() {
+                true
+            } else {
+                str_less(b, a)
+            }
+            if swap {
+                let tmp = to_render[si].clone()
+                to_render[si] = to_render[sj].clone()
+                to_render[sj] = tmp
+            }
+            sj = sj + 1
+        }
+        si = si + 1
+    }
+    let child_rendered = rendered.clone()
+    for decl in to_render { child_rendered.push(decl.clone()) }
+    out.push(60)
+    push_str_bytes(mut out, node.qname)
+    let ri: u64 = 0
+    loop {
+        if ri >= to_render.len() { break }
+        if to_render[ri].prefix.is_empty() {
+            push_str_bytes(mut out, " xmlns=\"")
+        } else {
+            push_str_bytes(mut out, " xmlns:")
+            push_str_bytes(mut out, to_render[ri].prefix)
+            push_str_bytes(mut out, "=\"")
+        }
+        c14n_escape_attr(mut out, to_render[ri].uri)
+        out.push(34)
+        ri = ri + 1
+    }
+    // Attributes (namespace declarations excluded), sorted by
+    // namespace URI then local name; namespace-less first.
+    let attr_idx = Vec.new<u64>()
+    ai = 0
+    loop {
+        if ai >= node.attr_keys.len() { break }
+        let key = node.attr_keys[ai]
+        if key != "xmlns" && !key.starts_with("xmlns:") {
+            attr_idx.push(ai)
+        }
+        ai = ai + 1
+    }
+    si = 0
+    loop {
+        if si >= attr_idx.len() { break }
+        let sj = si + 1
+        loop {
+            if sj >= attr_idx.len() { break }
+            let a = attr_idx[si]
+            let b = attr_idx[sj]
+            let a_ns = node.attr_namespaces[a]
+            let b_ns = node.attr_namespaces[b]
+            let swap = if a_ns != b_ns {
+                str_less(b_ns, a_ns)
+            } else {
+                str_less(xml_local_name(node.attr_keys[b]),
+                    xml_local_name(node.attr_keys[a]))
+            }
+            if swap {
+                attr_idx[si] = b
+                attr_idx[sj] = a
+            }
+            sj = sj + 1
+        }
+        si = si + 1
+    }
+    let ki: u64 = 0
+    loop {
+        if ki >= attr_idx.len() { break }
+        let a = attr_idx[ki]
+        out.push(32)
+        push_str_bytes(mut out, node.attr_keys[a])
+        push_str_bytes(mut out, "=\"")
+        c14n_escape_attr(mut out, node.attr_values[a])
+        out.push(34)
+        ki = ki + 1
+    }
+    out.push(62)
+    let ci: u64 = 0
+    loop {
+        if ci >= node.children.len() { break }
+        c14n_escape_text(mut out, node.text_segments[ci])
+        if ci.to_i64() != exclude_child {
+            let child_r = c14n_element(node.children[ci], scope,
+                child_rendered, inclusive, -1, mut out)
+            match child_r {
+                .Ok(_) => {},
+                .Err(m) => return .Err(m),
+            }
+        }
+        ci = ci + 1
+    }
+    c14n_escape_text(mut out,
+        node.text_segments[node.children.len()])
+    push_str_bytes(mut out, "</")
+    push_str_bytes(mut out, node.qname)
+    out.push(62)
+    .Ok(())
+}
+
+priv fn exc_c14n_subtree(node: XmlNode, ancestors: Vec<XmlNode>, inclusive: Vec<str>, exclude_child: i64) -> Result<Vec<u8>, str> {
+    let in_scope = Vec.new<NsBinding>()
+    let i: u64 = 0
+    loop {
+        if i >= ancestors.len() { break }
+        for decl in ns_decls_of(ancestors[i]) { in_scope.push(decl.clone()) }
+        i = i + 1
+    }
+    let out = Vec.new<u8>()
+    let r = c14n_element(node, in_scope, Vec.new<NsBinding>(),
+        inclusive, exclude_child, mut out)
+    match r {
+        .Ok(_) => .Ok(out),
+        .Err(m) => .Err(m),
+    }
+}
+
+// Exclusive canonicalization of a whole document (root apex),
+// for interop debugging and tests. Same strict parser and caps
+// as SAML parsing; comments/PIs/DTD are refused there.
+pub fn xml_exc_canonicalize_document(xml: str) -> Result<str, str> {
+    let doc_r = xml_parse_document(xml)
+    let root = match doc_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    let canon_r = exc_c14n_subtree(root, Vec.new<XmlNode>(),
+        Vec.new<str>(), -1)
+    let canon = match canon_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    str_of_bytes(canon)
+}
+
+// InclusiveNamespaces PrefixList of a CanonicalizationMethod or
+// Transform element: at most one such child, in the exc-c14n
+// namespace, PrefixList its only attribute, tokens NCNames or
+// #default, bounded count. Anything else is refused.
+priv fn inclusive_prefixes_of(node: XmlNode) -> Result<Vec<str>, str> {
+    let out = Vec.new<str>()
+    if node.children.is_empty() { return .Ok(out) }
+    if node.children.len() != 1
+        || node.children[0].local_name != "InclusiveNamespaces"
+        || node.children[0].namespace_uri != XML_EXC_C14N_NS {
+        return .Err("saml: algorithm element shape is refused")
+    }
+    let inc = node.children[0]
+    if !inc.children.is_empty() || !xml_trim(inc.text).is_empty() {
+        return .Err("saml: InclusiveNamespaces shape is refused")
+    }
+    let ai: u64 = 0
+    loop {
+        if ai >= inc.attr_keys.len() { break }
+        let key = inc.attr_keys[ai]
+        if key != "PrefixList" && key != "xmlns"
+            && !key.starts_with("xmlns:") {
+            return .Err("saml: InclusiveNamespaces attribute is refused")
+        }
+        ai = ai + 1
+    }
+    let list = xml_opt_attr(inc, "PrefixList")
+    if list.is_empty() || list.len() > 512 {
+        return .Err("saml: InclusiveNamespaces PrefixList is refused")
+    }
+    let parts = list.split(" ")
+    let i: u64 = 0
+    loop {
+        if i >= parts.len() { break }
+        let token = xml_trim(parts[i])
+        if !token.is_empty() {
+            if token != "#default"
+                && !xml_ncname_error(token).is_empty() {
+                return .Err("saml: InclusiveNamespaces prefix is refused")
+            }
+            if out.contains(token) {
+                return .Err("saml: InclusiveNamespaces prefix is duplicated")
+            }
+            out.push(token)
+            if out.len() > 32 {
+                return .Err("saml: InclusiveNamespaces holds too many prefixes")
+            }
+        }
+        i = i + 1
+    }
+    if out.is_empty() {
+        return .Err("saml: InclusiveNamespaces PrefixList is refused")
+    }
+    .Ok(out)
+}
+
+// ---------- signature verification over the parsed tree ----------
+//
+// The tree is re-derived here rather than trusting the
+// SamlSignatureInfo summary: the signed element is the direct
+// Assertion (or Response) child whose ID the Reference names
+// exactly, there is exactly one Signature on it, and every
+// Signature element in the document is one that was verified.
+// That, with the parser's duplicate-ID and wrapping-position
+// refusals, is the anti-signature-wrapping boundary: the
+// element whose digest verifies is the element the profile
+// checks consume, by construction.
+
+priv fn count_signatures(node: XmlNode) -> u64 {
+    let total: u64 = 0
+    if node.local_name == "Signature"
+        && node.namespace_uri == XMLDSIG_NS {
+        total = 1
+    }
+    let i: u64 = 0
+    loop {
+        if i >= node.children.len() { break }
+        total = total + count_signatures(node.children[i])
+        i = i + 1
+    }
+    total
+}
+
+priv fn dsig_child(node: XmlNode, local_name: str) -> Result<XmlNode, str> {
+    let found = Vec.new<XmlNode>()
+    let i: u64 = 0
+    loop {
+        if i >= node.children.len() { break }
+        if node.children[i].local_name == local_name {
+            found.push(node.children[i].clone())
+        }
+        i = i + 1
+    }
+    if found.len() != 1 {
+        return .Err("saml: signature must hold exactly one ${local_name}")
+    }
+    if found[0].namespace_uri != XMLDSIG_NS {
+        return .Err("saml: ${local_name} is not in the XML Signature namespace")
+    }
+    .Ok(found[0].clone())
+}
+
+priv fn hash_alg_of_uri(uri: str) -> str {
+    if uri.ends_with("sha256") { return "sha256" }
+    if uri.ends_with("sha384") { return "sha384" }
+    if uri.ends_with("sha512") { return "sha512" }
+    ""
+}
+
+// Verifies the one Signature carried by scope_node (the
+// Assertion or the Response). ancestors are the elements above
+// scope_node, outermost first, for namespace context.
+priv fn verify_one_signature(scope_node: XmlNode, ancestors: Vec<XmlNode>, scope: str, key: SamlIdpKey) -> Result<(), str> {
+    let sig_index: i64 = -1
+    let sig_count: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= scope_node.children.len() { break }
+        if scope_node.children[i].local_name == "Signature" {
+            sig_count = sig_count + 1
+            sig_index = i.to_i64()
+        }
+        i = i + 1
+    }
+    if sig_count != 1 {
+        return .Err("saml: ${scope} must carry exactly one Signature")
+    }
+    let sig = scope_node.children[sig_index.to_u64()]
+    if sig.namespace_uri != XMLDSIG_NS {
+        return .Err("saml: Signature is not in the XML Signature namespace")
+    }
+    let signed_info_r = dsig_child(sig, "SignedInfo")
+    let signed_info = match signed_info_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    let sig_value_r = dsig_child(sig, "SignatureValue")
+    let sig_value_node = match sig_value_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    if signed_info.children.len() != 3 {
+        return .Err("saml: SignedInfo shape is refused")
+    }
+    let canon_node = signed_info.children[0]
+    let method_node = signed_info.children[1]
+    let reference = signed_info.children[2]
+    if canon_node.local_name != "CanonicalizationMethod"
+        || method_node.local_name != "SignatureMethod"
+        || reference.local_name != "Reference"
+        || canon_node.namespace_uri != XMLDSIG_NS
+        || method_node.namespace_uri != XMLDSIG_NS
+        || reference.namespace_uri != XMLDSIG_NS {
+        return .Err("saml: SignedInfo shape is refused")
+    }
+    let canon_alg = xml_opt_attr(canon_node, "Algorithm")
+    if !saml_canon_allowed(canon_alg) {
+        return .Err("saml: canonicalization method is refused")
+    }
+    let canon_inclusive_r = inclusive_prefixes_of(canon_node)
+    let canon_inclusive = match canon_inclusive_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    if !method_node.children.is_empty()
+        || !xml_trim(method_node.text).is_empty() {
+        return .Err("saml: SignatureMethod shape is refused")
+    }
+    let method_alg = xml_opt_attr(method_node, "Algorithm")
+    if !saml_signature_method_allowed(method_alg) {
+        return .Err("saml: signature method is refused")
+    }
+    let hash_alg = hash_alg_of_uri(method_alg)
+    let key_matches = if method_alg.contains("#rsa-") {
+        key.kind == "rsa"
+    } else {
+        key.kind == "ecdsa-p256" || key.kind == "ecdsa-p384"
+    }
+    if !key_matches {
+        return .Err("saml: signature method does not match the pinned IdP key")
+    }
+    // Reference must name the enclosing element exactly; no
+    // other URI form (empty, external, xpointer, bare name)
+    // is ever resolved.
+    let scope_id = xml_opt_attr(scope_node, "ID")
+    if scope_id.is_empty()
+        || xml_opt_attr(reference, "URI") != "#${scope_id}" {
+        return .Err("saml: signature Reference does not name the ${scope}")
+    }
+    if !(xml_attr(reference, "Type") is .None) {
+        return .Err("saml: Reference Type attribute is refused")
+    }
+    let transforms_r = dsig_child(reference, "Transforms")
+    let transforms_node = match transforms_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    if transforms_node.children.len() != 2 {
+        return .Err("saml: signature transforms are refused")
+    }
+    let t0 = transforms_node.children[0]
+    let t1 = transforms_node.children[1]
+    if t0.local_name != "Transform" || t1.local_name != "Transform"
+        || t0.namespace_uri != XMLDSIG_NS
+        || t1.namespace_uri != XMLDSIG_NS
+        || xml_opt_attr(t0, "Algorithm")
+            != "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
+        || xml_opt_attr(t1, "Algorithm")
+            != "http://www.w3.org/2001/10/xml-exc-c14n#" {
+        return .Err("saml: signature transforms are refused")
+    }
+    if !t0.children.is_empty() || !xml_trim(t0.text).is_empty() {
+        return .Err("saml: enveloped transform shape is refused")
+    }
+    let digest_inclusive_r = inclusive_prefixes_of(t1)
+    let digest_inclusive = match digest_inclusive_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    let digest_method_r = dsig_child(reference, "DigestMethod")
+    let digest_method_node = match digest_method_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    let digest_alg_uri = xml_opt_attr(digest_method_node, "Algorithm")
+    if !saml_digest_method_allowed(digest_alg_uri) {
+        return .Err("saml: digest method is refused")
+    }
+    let digest_value_r = dsig_child(reference, "DigestValue")
+    let digest_value_node = match digest_value_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    if !digest_value_node.children.is_empty()
+        || !sig_value_node.children.is_empty() {
+        return .Err("saml: signature value shape is refused")
+    }
+    let expected_digest_r = b64_decode(
+        xml_strip_ws(digest_value_node.text))
+    let expected_digest = match expected_digest_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: DigestValue is not base64"),
+    }
+    let signature_r = b64_decode(xml_strip_ws(sig_value_node.text))
+    let signature = match signature_r {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saml: SignatureValue is not base64"),
+    }
+    if signature.len() > 512 {
+        return .Err("saml: SignatureValue length is refused")
+    }
+    // Digest over the enveloped-transformed, exclusive-
+    // canonicalized scope element.
+    let canon_r = exc_c14n_subtree(scope_node, ancestors,
+        digest_inclusive, sig_index)
+    let canon = match canon_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    let actual_digest = hash_bytes(hash_alg_of_uri(digest_alg_uri), canon)
+    if !ct_bytes_equal(actual_digest, expected_digest) {
+        return .Err("saml: signature digest does not match the ${scope}")
+    }
+    // Signature over the exclusive-canonicalized SignedInfo,
+    // in its full ancestor namespace context.
+    let si_ancestors = ancestors.clone()
+    si_ancestors.push(scope_node.clone())
+    si_ancestors.push(sig.clone())
+    let si_canon_r = exc_c14n_subtree(signed_info, si_ancestors,
+        canon_inclusive, -1)
+    let si_canon = match si_canon_r {
+        .Ok(v) => v, .Err(m) => return .Err(m),
+    }
+    let verified = if key.kind == "rsa" {
+        rsa_verify(key, hash_alg, si_canon, signature)
+    } else {
+        ecdsa_verify(key, hash_alg, si_canon, signature)
+    }
+    if !verified {
+        return .Err("saml: signature does not verify for the ${scope}")
+    }
+    .Ok(())
+}
+
+// Full cryptographic check: assertion signature mandatory,
+// response signature verified when present, and no Signature
+// element anywhere in the document goes unverified.
+priv fn saml_crypto_verify(root: XmlNode, response: SamlResponse, key: SamlIdpKey) -> Result<(), str> {
+    let key_e = saml_idp_key_error(key)
+    if !key_e.is_empty() { return .Err(key_e) }
+    if root.local_name != "Response"
+        || root.namespace_uri != SAML_PROTOCOL_NS
+        || xml_opt_attr(root, "ID") != response.id {
+        return .Err("saml: response element does not match the parsed response")
+    }
+    let assertions = Vec.new<XmlNode>()
+    let i: u64 = 0
+    loop {
+        if i >= root.children.len() { break }
+        if root.children[i].local_name == "Assertion" {
+            assertions.push(root.children[i].clone())
+        }
+        i = i + 1
+    }
+    if assertions.len() != 1
+        || assertions[0].namespace_uri != SAML_ASSERTION_NS
+        || xml_opt_attr(assertions[0], "ID") != response.assertion_id {
+        return .Err("saml: assertion element does not match the parsed response")
+    }
+    let verified_count: u64 = 0
+    let assertion_r = verify_one_signature(assertions[0],
+        [root.clone()], "assertion", key)
+    match assertion_r {
+        .Ok(_) => { verified_count = verified_count + 1 },
+        .Err(m) => return .Err(m),
+    }
+    if response.response_signature_present {
+        let response_r = verify_one_signature(root,
+            Vec.new<XmlNode>(), "response", key)
+        match response_r {
+            .Ok(_) => { verified_count = verified_count + 1 },
+            .Err(m) => return .Err(m),
+        }
+    }
+    if count_signatures(root) != verified_count {
+        return .Err("saml: document holds an unverified Signature element")
+    }
+    .Ok(())
+}

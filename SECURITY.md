@@ -7,9 +7,9 @@ This package follows the
 Where this file is stricter, this file wins for this package.
 
 Blood is early pre-alpha, and this package inherits that reality.
-This package performs no SAML signature verification and uses no
-TLS; nothing here is audited or certified. Its SAML verification
-path always returns `Err` by design (see below).
+This package uses no TLS; nothing here is audited or certified.
+Its SAML signature verification runs only against a caller-pinned
+IdP key (see below); the keyless path always returns `Err`.
 Do not treat a green test or lint result from this package as a
 security audit of your own code.
 
@@ -78,12 +78,16 @@ Targets for an independently maintained project, not an SLA:
   values the caller transports to/from its IdP and provisioning
   endpoints over the caller's TLS
 
-**Do not log anyone in with this package's SAML response handling.**
-XML Signature canonicalization and cryptographic verification
-(XML-DSig) are not implemented here; presence/shape checks are not
-verification, `verify_saml_response` always returns `Err`, and data
-from `parse_saml_response_unverified` must never be trusted for
-sign-in. The production sign-in path is `bloodstack-auth`. SCIM
+**Log in only through `verify_saml_response_with_key`.**
+XML Signature verification (exclusive c14n, enveloped transform,
+SHA-2 digests, RSA PKCS#1 v1.5 / ECDSA P-256/P-384 in pure Blood)
+runs against a caller-pinned IdP key; `KeyInfo` in the message is
+never trusted. The keyless `verify_saml_response` always returns
+`Err`, and data from `parse_saml_response_unverified` must never
+be trusted for sign-in. Certificate pinning extracts the key
+without chain/expiry/name validation -- the pin is the trust
+anchor and rotation is the caller's job. The verifier is not
+constant-time and runs on public data only. SCIM
 provisioning endpoints built on this package still need the caller's
 authentication, authorization, and tenant isolation on every
 operation — a well-formed SCIM resource is not an authorized one.

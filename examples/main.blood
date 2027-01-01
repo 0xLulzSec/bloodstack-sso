@@ -105,5 +105,5 @@ pub fn main() needs { std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, s
     }
     std.sys.Stdio.write_out("SAML AuthnRequest ${request.id} (expires ${request.expires_at}):\n${request.xml}\n\n")?
     std.sys.Stdio.write_out("POST form field: SAMLRequest to ${idp.sso_url}\n")?
-    std.sys.Stdio.write_out("Response verification fails closed in this stage: XML Signature verification is not implemented, so no response is accepted for sign-in yet.\n")?
+    std.sys.Stdio.write_out("Response verification: verify_saml_response_with_key checks the XML Signature against a pinned IdP key; the keyless verify_saml_response always refuses.\n")?
 }

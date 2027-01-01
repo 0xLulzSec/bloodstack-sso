@@ -19,7 +19,7 @@ messages travel over HTTPS with `application/scim+json` behind
 provisioning-client authentication, and the SAML pending
 request from `saml_begin_authn_request_random` must be stored
 server-side, bound to the browser session, used once, and
-discarded after the response. Response verification fails
-closed in this stage: XML Signature verification is not
-implemented, so no response is accepted for sign-in yet. See
+discarded after the response. Response verification goes
+through `verify_saml_response_with_key` against a pinned IdP
+key; the keyless `verify_saml_response` always refuses. See
 the package README limits.

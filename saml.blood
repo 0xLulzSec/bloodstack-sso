@@ -12,18 +12,17 @@ namespace bloodstack_sso
 // Reference naming the enclosing element, and non-empty base64
 // DigestValue and SignatureValue, or the response is refused.
 //
-// Fail-closed boundary, stated plainly: XML Signature
-// canonicalization and cryptographic verification (XML-DSig) are
-// NOT implemented in this stage, and the standard library crypto
-// module offers no RSA or ECDSA verification for the signature
-// algorithms IdPs use. Presence and shape checks are not
-// verification. verify_saml_response therefore always returns
-// Err, even for a structurally perfect, signature-carrying
-// response, and parse_saml_response_unverified returns data that
-// must never be trusted for sign-in. This stage exists so request
-// generation, response shape handling, and signature presence
-// policy can be reviewed and tested before signature
-// verification lands; do not build a login on it yet.
+// XML Signature verification is implemented in xmldsig.blood
+// (exclusive canonicalization, enveloped transform, SHA-2
+// digests, RSA PKCS#1 v1.5 and ECDSA P-256/P-384 verify in pure
+// Blood) against a caller-pinned IdP key: build one with
+// saml_idp_key_rsa / saml_idp_key_ec_p256 / saml_idp_key_ec_p384
+// / saml_idp_key_from_spki_b64 / saml_idp_key_from_certificate_b64
+// and call verify_saml_response_with_key. The keyless
+// verify_saml_response entry points have no trust anchor, so
+// they still always return Err; parse_saml_response_unverified
+// returns data that must never be trusted for sign-in. KeyInfo
+// in the message is never trusted or fetched.
 //
 // The HTTP-Redirect binding is not generated: it needs raw
 // DEFLATE, which this package does not implement. The POST
@@ -272,6 +271,12 @@ pub struct XmlNode {
     pub attr_namespaces: Vec<str>
     pub children: Vec<XmlNode>
     pub text: str
+    // Ordered character data: text_segments[i] is the text
+    // before children[i], and the last entry is the text after
+    // the final child, so len == children.len() + 1 and the
+    // concatenation equals text. Mixed-content order is what
+    // canonicalization signs; text alone would lose it.
+    pub text_segments: Vec<str>
 }
 
 priv struct XmlParsed {
@@ -691,6 +696,7 @@ priv fn xml_parse_element(xml: str, pos: u64, depth: u64, ns_prefixes: Vec<str>,
         attr_namespaces: attr_namespaces,
         children: Vec.new<XmlNode>(),
         text: "",
+        text_segments: [""],
     }
     if self_closing {
         return .Ok(XmlParsed { node: node, next_pos: cur, node_count: 1 })
@@ -733,6 +739,7 @@ priv fn xml_parse_element(xml: str, pos: u64, depth: u64, ns_prefixes: Vec<str>,
             }
             cur = child.next_pos
             node.children.push(child.node)
+            node.text_segments.push("")
         } else {
             let text_start = cur
             loop {
@@ -747,6 +754,10 @@ priv fn xml_parse_element(xml: str, pos: u64, depth: u64, ns_prefixes: Vec<str>,
                 .Err(m) => return .Err(m),
             }
             node.text.push(text)
+            let seg_last = node.text_segments.len() - 1
+            let merged = node.text_segments[seg_last].clone()
+            merged.push(text)
+            node.text_segments[seg_last] = merged
         }
     }
 }
@@ -1428,8 +1439,9 @@ pub fn saml_pending_from_store(stored: str, now: i64) -> Result<SamlPendingReque
 
 // One ds:Signature element as found in a response: where it sits
 // ("response" or "assertion") and the algorithm and reference
-// shape it declares. This records presence and shape only; no
-// digest or signature value has been cryptographically checked.
+// shape it declares. This records presence and shape only; the
+// cryptographic check is saml_crypto_verify in xmldsig.blood,
+// reached through verify_saml_response_with_key.
 pub struct SamlSignatureInfo {
     pub scope: str
     pub canonicalization_method: str
@@ -1671,8 +1683,8 @@ priv fn saml_collect_ids(node: XmlNode, mut ids: Vec<str>) -> str {
         }
         // xml:lang / xml:space are the only XML-namespace
         // attributes a SAML document may carry (IdPs put
-        // xml:lang on Response; the production verifier's
-        // exclusive c14n inherits it at the apex). Their values
+        // xml:lang on Response; exclusive c14n does not inherit
+        // it at the apex, see xmldsig.blood). Their values
         // are bounded here; any other xml:* is refused typed,
         // never inherited blindly.
         if node.attr_namespaces[ai] == XML_NS {
@@ -1816,7 +1828,16 @@ priv fn saml_dsig_subtree_error(node: XmlNode) -> str {
     loop {
         if i >= node.children.len() { break }
         let child = node.children[i]
-        if child.namespace_uri != XMLDSIG_NS {
+        // InclusiveNamespaces lives in the exc-c14n namespace;
+        // its exact shape is validated where it may appear
+        // (CanonicalizationMethod / Transform) and refused
+        // everywhere else by the child allowlists.
+        let expected_ns = if child.local_name == "InclusiveNamespaces" {
+            XML_EXC_C14N_NS.clone()
+        } else {
+            XMLDSIG_NS.clone()
+        }
+        if child.namespace_uri != expected_ns {
             return "saml: signature child is not in the XML Signature namespace"
         }
         let e = saml_dsig_subtree_error(child)
@@ -1883,8 +1904,8 @@ priv fn saml_signatures_of(parent: XmlNode, scope: str) -> Result<Vec<SamlSignat
         }
         // X509Data shape: only the schema children, and a
         // certificate leaf must be strict base64 text. The cert
-        // itself is never trusted here (pinned key lives in the
-        // production verifier); garbage that another processor
+        // itself is never trusted here (the pinned key is the
+        // caller-supplied SamlIdpKey); garbage that another processor
         // might decode differently is refused by shape.
         let x509_nodes = xml_children_named(key_info, "X509Data")
         let xi: u64 = 0
@@ -1953,8 +1974,12 @@ priv fn saml_signatures_of(parent: XmlNode, scope: str) -> Result<Vec<SamlSignat
     if !ref_order_e.is_empty() { return .Err(ref_order_e) }
     let ref_text_e = saml_container_text_error(reference, "Reference")
     if !ref_text_e.is_empty() { return .Err(ref_text_e) }
-    if !canon_node.children.is_empty()
-        || !method_node.children.is_empty()
+    let canon_inc_r = inclusive_prefixes_of(canon_node)
+    match canon_inc_r {
+        .Ok(_) => {},
+        .Err(m) => return .Err(m),
+    }
+    if !method_node.children.is_empty()
         || !xml_trim(canon_node.text).is_empty()
         || !xml_trim(method_node.text).is_empty() {
         return .Err("saml: algorithm element must hold no elements")
@@ -1979,8 +2004,13 @@ priv fn saml_signatures_of(parent: XmlNode, scope: str) -> Result<Vec<SamlSignat
         let ti: u64 = 0
         loop {
             if ti >= transform_nodes.len() { break }
-            if !transform_nodes[ti].children.is_empty()
-                || !xml_trim(transform_nodes[ti].text).is_empty() {
+            let transform_inc_r = inclusive_prefixes_of(
+                transform_nodes[ti])
+            match transform_inc_r {
+                .Ok(_) => {},
+                .Err(m) => return .Err(m),
+            }
+            if !xml_trim(transform_nodes[ti].text).is_empty() {
                 return .Err("saml: Transform must hold no elements")
             }
             let alg_r = xml_req_attr(transform_nodes[ti], "Algorithm")
@@ -2781,8 +2811,8 @@ pub fn saml_replay_expires_at(response: SamlResponse, skew_seconds: i64) -> Resu
 
 priv fn saml_canon_allowed(alg: str) -> bool {
     // Exclusive canonicalization only, without comments: the
-    // narrow shape the production verifier in bloodstack-auth
-    // implements. Inclusive c14n and WithComments are refused.
+    // shape xmldsig.blood implements. Inclusive c14n and
+    // WithComments are refused.
     alg == "http://www.w3.org/2001/10/xml-exc-c14n#"
 }
 
@@ -2895,11 +2925,11 @@ pub fn saml_signature_presence(response: SamlResponse) -> Result<str, str> {
     .Ok(std.text.join(scopes, "+"))
 }
 
-// Runs every Web Browser SSO profile check that does not need a
-// signature, then fails closed: XML Signature verification is not
-// implemented in this stage, so this function always returns Err
-// and no response is ever accepted for sign-in through it. The
-// distinct error for an otherwise-valid response names that
+// Runs every Web Browser SSO profile check, then fails closed:
+// this entry point carries no pinned IdP key, so there is no
+// trust anchor to verify the signature against and it always
+// returns Err. Use verify_saml_response_with_key for sign-in.
+// The distinct error for an otherwise-valid response names that
 // boundary; earlier errors name the profile check that failed.
 //
 // Atomic ACS protocol around this call (caller store): consume
@@ -2912,7 +2942,29 @@ pub fn saml_signature_presence(response: SamlResponse) -> Result<str, str> {
 pub fn verify_saml_response(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pending: SamlPendingRequest, presented_relay_state: Option<str>, browser_session_hash: str, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
     verify_saml_response_inner(xml, sp, idp, pending,
         presented_relay_state, browser_session_hash, "", now,
-        skew_seconds)
+        skew_seconds, .None)
+}
+
+// The sign-in entry point: every profile check of
+// verify_saml_response plus real XML Signature verification
+// (xmldsig.blood) against the caller-pinned IdP key. The
+// assertion signature must verify; a response signature, when
+// present, must verify too; no Signature element in the
+// document goes unverified. On .Ok the caller must still
+// check-and-insert saml_replay_key before creating a session.
+pub fn verify_saml_response_with_key(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, presented_relay_state: Option<str>, browser_session_hash: str, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
+    verify_saml_response_inner(xml, sp, idp, pending,
+        presented_relay_state, browser_session_hash, "", now,
+        skew_seconds, .Some(key.clone()))
+}
+
+// verify_saml_response_with_key plus an expected
+// AuthnContextClassRef (see verify_saml_response_with_context).
+pub fn verify_saml_response_with_key_and_context(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, key: SamlIdpKey, pending: SamlPendingRequest, presented_relay_state: Option<str>, browser_session_hash: str, expected_authn_context: str, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
+    verify_saml_response_inner(
+        xml, sp, idp, pending, presented_relay_state,
+        browser_session_hash, expected_authn_context, now,
+        skew_seconds, .Some(key.clone()))
 }
 
 // As verify_saml_response, plus an expected
@@ -2924,10 +2976,10 @@ pub fn verify_saml_response_with_context(xml: str, sp: SamlSpConfig, idp: SamlId
     verify_saml_response_inner(
         xml, sp, idp, pending, presented_relay_state,
         browser_session_hash, expected_authn_context, now,
-        skew_seconds)
+        skew_seconds, .None)
 }
 
-priv fn verify_saml_response_inner(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pending: SamlPendingRequest, presented_relay_state: Option<str>, browser_session_hash: str, expected_authn_context: str, now: i64, skew_seconds: i64) -> Result<SamlResponse, str> {
+priv fn verify_saml_response_inner(xml: str, sp: SamlSpConfig, idp: SamlIdpConfig, pending: SamlPendingRequest, presented_relay_state: Option<str>, browser_session_hash: str, expected_authn_context: str, now: i64, skew_seconds: i64, key: Option<SamlIdpKey>) -> Result<SamlResponse, str> {
     let e = saml_config_error(sp, idp)
     if !e.is_empty() { return .Err(e) }
     e = now_error(now)
@@ -2991,6 +3043,24 @@ priv fn verify_saml_response_inner(xml: str, sp: SamlSpConfig, idp: SamlIdpConfi
     match presence_r {
         .Ok(_) => {},
         .Err(m) => return .Err(m),
+    }
+    // Cryptographic verification before any profile semantics
+    // are trusted: digest and signature over the exact element
+    // the profile checks below consume.
+    if !(key is .None) {
+        let tree_r = xml_parse_document(xml)
+        let tree = match tree_r {
+            .Ok(v) => v,
+            .Err(m) => return .Err(m),
+        }
+        let crypto_r = saml_crypto_verify(tree, response, key ?? SamlIdpKey {
+            kind: "", rsa_modulus: Vec.new<u8>(),
+            rsa_exponent: Vec.new<u8>(), ec_x: Vec.new<u8>(),
+            ec_y: Vec.new<u8>() })
+        match crypto_r {
+            .Ok(_) => {},
+            .Err(m) => return .Err(m),
+        }
     }
     if response.status_code != "urn:oasis:names:tc:SAML:2.0:status:Success" {
         return .Err("saml: status is not Success")
@@ -3122,5 +3192,8 @@ priv fn verify_saml_response_inner(xml: str, sp: SamlSpConfig, idp: SamlIdpConfi
         && response.authn_instant < pending.created_at - skew_seconds {
         return .Err("saml: ForceAuthn was requested but AuthnInstant predates the request")
     }
-    .Err("saml: XML Signature verification is not implemented in this stage; response must not be trusted")
+    if key is .None {
+        return .Err("saml: XML Signature verification is not implemented in this stage without a pinned IdP key; use verify_saml_response_with_key; response must not be trusted")
+    }
+    .Ok(response)
 }

@@ -3482,3 +3482,325 @@ test "audit sso12 signaturevalue strict base64 at parse" {
         && m.contains("SignatureValue")
     assert parse_saml_response_unverified(saml_good_xml()) is .Ok(_)
 }
+
+
+// ---------- XMLDSig verification (real signatures) ----------
+//
+// Fixtures below were signed offline with OpenSSL over
+// exclusive-canonicalized (libxml2) assertion/SignedInfo forms
+// for the saml_sp()/saml_idp()/saml_pending() identities at NOW.
+// Only public keys, certificates, and signatures are embedded;
+// no private key material is in this repository.
+
+fn saml_keyed_verify(xml: str, key: SamlIdpKey, now: i64) -> Result<SamlResponse, str> {
+    verify_saml_response_with_key(xml, saml_sp(), saml_idp(), key,
+        saml_pending(), .None, SESSION_HASH, now, 60)
+}
+
+fn saml_rsa_key() -> SamlIdpKey {
+    match saml_idp_key_from_spki_b64(SAML_RSA_SPKI) {
+        .Ok(v) => v,
+        .Err(_) => SamlIdpKey { kind: "", rsa_modulus: Vec.new<u8>(),
+            rsa_exponent: Vec.new<u8>(), ec_x: Vec.new<u8>(),
+            ec_y: Vec.new<u8>() },
+    }
+}
+const SAML_RSA_SPKI: str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyb0UMEZWTDJvuy82QbFmOXy0xVmPqRz5JgVYC/JAqPfFHDtMS70mcpEy5z2DYtLXDnJdscr/om6lmvIsXKC8Z7pUbGxjKDC1DUa4Jw4j//Wsw+4w+Xeb/dzieu+usfzDT/b/dclcUqcLcpOUds2xXEAh5T7/chPUjKY/ygZDs+GDesTLtthm/PJTqpgfIJIMnCJOw2QaL/BO0ER5iCMMuADT+ArWjC7D1ninp6Omabpf5n408j+1cU29eMZImptCAdAqH4Pm7BAjK1htQ2LUfT6tDKiWYd0WLp9mK3YjU72a6LwDbDiuNrqKIYGk/solLaTvJzLf81Iwr6YxmVWEoQIDAQAB"
+const SAML_RSA_WRONG_SPKI: str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7PslaXdPeQjfIrmsH26uu2Pg43Se8UvUSkDbNjXRRyfmP3TPqPQglMz6PNlTe+Nb3+j7BoBbJdMP+wLjn46oqTMUPiEJK6BXKGm0Tf1OGB/ARUURkzpK6r5+3DNB/42r11430/USwhtnEtuiUSP01qteGBeZyKcDXFMMwjzzbKWlZRSsFdDAmmgmCH2rAfgffhqjFEWCA1sQf7qlSr+J4Tv40FvA2aw8J/5p+pvzJcfgpjOtevPzNgxAHzsYduY4ARuavS4UCXFW+FBltSVyK4ok7sCZlUmrZiSVk7+LYSUIY5gwddeE9QBhZmTcVXeYEuT4kH1DgtM99JlWbbJ5IwIDAQAB"
+const SAML_P256_SPKI: str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERcb41LAePrL2g+IHH04AGiOV1p3HY++dEPHWHI34UH/E6sgNycbrhlOr8fZLSj/j3Hx/X5j8gnbhFfUSI1Mvlg=="
+const SAML_P384_SPKI: str = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE5pk8UeNp4U7pa02/e812pcVukb6usmYarogc8zihr34mrd41f/6Lv1t5C1OODG/vZBfF7wxVm4v2tJr6+aJc+1ur33lyGbvcWyIixUKkfO8RgZpxu/U15JsxcVBQGGyM"
+const SAML_RSA_CERT: str = "MIIDFTCCAf2gAwIBAgIUOkZy64pxsojAHXpHe5my7ST5wrowDQYJKoZIhvcNAQELBQAwGjEYMBYGA1UEAwwPaWRwLmV4YW1wbGUuY29tMB4XDTI3MDEwMTA3NDUzOFoXDTM2MTIyOTA3NDUzOFowGjEYMBYGA1UEAwwPaWRwLmV4YW1wbGUuY29tMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyb0UMEZWTDJvuy82QbFmOXy0xVmPqRz5JgVYC/JAqPfFHDtMS70mcpEy5z2DYtLXDnJdscr/om6lmvIsXKC8Z7pUbGxjKDC1DUa4Jw4j//Wsw+4w+Xeb/dzieu+usfzDT/b/dclcUqcLcpOUds2xXEAh5T7/chPUjKY/ygZDs+GDesTLtthm/PJTqpgfIJIMnCJOw2QaL/BO0ER5iCMMuADT+ArWjC7D1ninp6Omabpf5n408j+1cU29eMZImptCAdAqH4Pm7BAjK1htQ2LUfT6tDKiWYd0WLp9mK3YjU72a6LwDbDiuNrqKIYGk/solLaTvJzLf81Iwr6YxmVWEoQIDAQABo1MwUTAdBgNVHQ4EFgQUlwveVE8fyUQl3vozMLgdxwKUpOAwHwYDVR0jBBgwFoAUlwveVE8fyUQl3vozMLgdxwKUpOAwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAqnYoT2+JqFF3H2tU3QOvCFlSBQ3e24CQFunQfbvcs+vxmu4SnRO27EbxM9tsyFC29cFHzhkphwOGubWBiUiluA8BKXmx7TAslBWlAsHguCqXL47RkI4+w9LOonwu4LUmlpSxu9yJsWq8UHL7vnNyWJwAWfAsv8uXRV2GBO+Pu8L8OxR/exVnlQcGisR9Xq7mBm7JsxXzPxArFBqpJw1l592kJ/OAoE6pYv4kJZW+0/hOiqzw2XDVhcUrMr+4xQiKXwjmEdlR2P4dkyKRgLNXTm599HiiIdbnuDTwo3BQdxdLsn3g82ATlxG5J0f54vT57y0/z3oWJPL46wUz5QbJFA=="
+const SAML_P256_CERT: str = "MIIBiTCCAS+gAwIBAgIUdzpmtds/bcLpFE5Waf0ZdVYcR5owCgYIKoZIzj0EAwIwGjEYMBYGA1UEAwwPaWRwLmV4YW1wbGUuY29tMB4XDTI3MDEwMTA3NDUzOFoXDTM2MTIyOTA3NDUzOFowGjEYMBYGA1UEAwwPaWRwLmV4YW1wbGUuY29tMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERcb41LAePrL2g+IHH04AGiOV1p3HY++dEPHWHI34UH/E6sgNycbrhlOr8fZLSj/j3Hx/X5j8gnbhFfUSI1MvlqNTMFEwHQYDVR0OBBYEFIOsIlnrunIFD/eIjeN8CJP8vildMB8GA1UdIwQYMBaAFIOsIlnrunIFD/eIjeN8CJP8vildMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgHi7/dyDsW0vKhc5blOQ2gemzFKxabNNwX6XNXviRyVcCIQD3321PXg9ZXHtfWHSIs2A1wYtDBg6ixLYSh3+CtwXoPQ=="
+const SAML_SIGNED_RSA: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>L0NcJEvMJdDvFinFPF4g/Axpu0PvCFIHPchWj+cwmxw=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>xQ8NVOrphoPIluFE48MR58w0BhIzM7NW6XYl843j00nTDbz3t5ZazCLU/bpPsnroLQxEefIFXvVz7h2TW6c4i9+oi7UwDq/o5wU6g9Gp8ZHOPSQY+s5z3vMo3YX8VwZhVhJDOP4765uxerGiYdnRxc5ZQnG8ZAObQuKii4YBb0d3D7ZNKOodNmMAWbr9rewhtG+ss99f9j9iBdD3Uc/Ts/YHIl/1ejxIIQIF5PXr9p/e4Lr1ljyI0A4CsFkpkrcLFzlE08MQazkQSZAn5fiBjYwNqDXa3y1SPmt9jbkL6jTqlV+9dHBKiYAzK0on49eEBy0K09ueHjnyGC3WSwGCjQ==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+const SAML_SIGNED_P256: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>L0NcJEvMJdDvFinFPF4g/Axpu0PvCFIHPchWj+cwmxw=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>6ZWWPhjMroJW+wOPHeO2Y7DKnI1oAGp0KlFWkvgFVSl0y01T5DPQ5gq3gxNZtJ54qhAHEk55HtkwRBsQbOVnXA==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+const SAML_SIGNED_P384: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#sha384\"/><ds:DigestValue>Hi2qxIg8toBjsftEk2E6TOa5tRJGGC1SzqQ2vhQR6Pxw99kuMtOuaHBvF0FxxG5M</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>SIwZKFY4RywPR6WVFPWPS4qMFGXg6qYzZIWqz5G3Cv+A/HK2t1jVWDzMumB/GlG9ovJO6AuqTSu12XzXh6bgxszcpWMFDaTx38WF2ItYVnBpyaFz+I5T8gq+igyQUo/v</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+const SAML_SIGNED_INCLUSIVE: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"><ec:InclusiveNamespaces xmlns:ec=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"ds\"/></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"><ec:InclusiveNamespaces xmlns:ec=\"http://www.w3.org/2001/10/xml-exc-c14n#\" PrefixList=\"saml samlp\"/></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>LZtVSMYE1T67tVXWhC1yOtFIuu8XiBLszdNduP3jJIQ=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>Knb3U6iKwR7OD2+DUq4sXT+RT0koTX3FeMMLwqcl3SY8/hxIXXeC8qhf2K0ti3vr/mDELt4hmJT3FWxUr7ElNPai6n31B370sTGyzRTBHksBd92TDx2hy2NL7DkOefC35thHT8YZj8tqMP+6ML0M1A2sNBDDetBDiVs16OPwW1Bq58s4AcZC9C1E4mUMo9rgzZdS9Z89Y0XDolk69kdHKLIZYRYmIoxpYgGbQ0oufeSX8c75T6rHhySN1eDbgh0ukQjZUIWDOfvXN/bMK9Dc05B6L2F7ekpFT4NiWxeTx2P1jhR0wor8BY4ZxlK0R6M057+3yY35EpQSaYBgIy3iJQ==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+const SAML_SIGNED_BOTH: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_resp1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>F/L2qGtVIzqPGN2Vc/YsfpV92fKyC3bcfM6UNnQyWio=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>xRJ61fNobjPtGmJJlVBo7hWZwHRw1Gfka6Q17svlb+GdvhDiYFqRhPvwSMKC6pT6Yr4NXgvAERYbPY6lsxfrr9XORT6LDnDLPbf3hlT2wkG5p+l6CnOvMjhMrBYB8sRbkZIe/9RTyQ876Ym1ORxYY3MKMgORa4HLOA5RdG+4IezYBRxalNADmReXgV1DfyeJBFqAmoDZg2qAlsGIxcJp4eFiLWQrC+rDPX7FVZz5XRmfMjcgQAPg9qRPaiHMEHmysmJmYrqjCvHLycnAGBnfhPIJ8KY8CoWr9+EJtV9RG+EOIqYNFeO2hFWnSZ4Gg5sLMfb0H5wuku/tYWfrbnb+vg==</ds:SignatureValue></ds:Signature><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>L0NcJEvMJdDvFinFPF4g/Axpu0PvCFIHPchWj+cwmxw=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>xQ8NVOrphoPIluFE48MR58w0BhIzM7NW6XYl843j00nTDbz3t5ZazCLU/bpPsnroLQxEefIFXvVz7h2TW6c4i9+oi7UwDq/o5wU6g9Gp8ZHOPSQY+s5z3vMo3YX8VwZhVhJDOP4765uxerGiYdnRxc5ZQnG8ZAObQuKii4YBb0d3D7ZNKOodNmMAWbr9rewhtG+ss99f9j9iBdD3Uc/Ts/YHIl/1ejxIIQIF5PXr9p/e4Lr1ljyI0A4CsFkpkrcLFzlE08MQazkQSZAn5fiBjYwNqDXa3y1SPmt9jbkL6jTqlV+9dHBKiYAzK0on49eEBy0K09ueHjnyGC3WSwGCjQ==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+const SAML_SIGNED_PRETTY: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\">
+  <saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>vmTbwBxV6Z3K4EbIxHPoUBxJQCo+1rW4653I3nMrMCU=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>lHtjLjuLxwGsM1I+pRU9xPHz0Y0QE1NBvzbPsea+iD5oyorQaPzuATInO/j60CEYn7I4H0g1EUdbfacF0QW5HTxVHUrBVjql1PCCqz66SY/zzeV58qPVLwo3VBl0j8NNnQNiZb542wBSGUf8bYXV+jL2HaTN65WaTTAPwpS8w62+IzwAgmvpA1Fl44v8maZUTSvU5gJPSyyd5MxmE1uzbn36qVC6UvKubwnsp84lfEPP80aEN9hpNlPQDEKXHhDdmxnQm/RExpe+oqWHuEu3tFZTc8pDA2rS1GbE7pYuyNAiKqGziFQ+R7QjQf6T5HHBGAedVNbB0d0oLj6fXdmPQA==</ds:SignatureValue></ds:Signature><saml:Subject>
+  <saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID>
+  <saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\">
+  <saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/>
+  </saml:SubjectConfirmation>
+  </saml:Subject>
+  <saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\">
+  <saml:AudienceRestriction>
+  <saml:Audience>https://app.example.com/saml</saml:Audience>
+  </saml:AudienceRestriction>
+  </saml:Conditions>
+  <saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\">
+  <saml:AuthnContext>
+  <saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef>
+  </saml:AuthnContext>
+  </saml:AuthnStatement>
+  <saml:AttributeStatement>
+  <saml:Attribute Name=\"email\">
+  <saml:AttributeValue>user@example.com</saml:AttributeValue>
+  </saml:Attribute>
+  <saml:Attribute Name=\"groups\">
+  <saml:AttributeValue>admins</saml:AttributeValue>
+  <saml:AttributeValue>devs</saml:AttributeValue>
+  </saml:Attribute>
+  </saml:AttributeStatement>
+  </saml:Assertion></samlp:Response>"
+const SAML_SIGNED_WRONG_AUDIENCE: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>fmyVkg1ZAC6N2xhWJHSTy4uOQ7RPvkpTM6ifFKWbz4k=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>rNfvn5jpXLhKYqx61DpN8I6L5ZLPmFjO9YcrkLZuyO/SGij5cjSCK/eZ9a41JMHW4dATrkSmiiOodoxzQiURW6yYG2QX/On/hzRPQIVQwErxtOh+ylW+d7P8iXBudOyHt6Qbz0d9wf7ogtj5eaCBcsKWMHUwtBx3L4jhuU40Cmr8XekWmNyIqfADWpFllbKStLRpF/1R+2LcXJNzgzfRZf00jvDTB3kNKJpd4VPFNzmM2V7u/rECmCCZiWXJvRw/StwZjt6qrA6egO4kTj7Kmnn7HNv4/4tnHeDMq0njVhaaqxYcO5tgegtJ/AhYOzeGSt+mU2LIdrjFw4/fwS9e0A==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://other.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+
+test "saml xmldsig rsa signature verifies with pinned key" {
+    let key = saml_rsa_key()
+    assert key.kind == "rsa" && key.rsa_modulus.len() == 256
+    let r = saml_keyed_verify(SAML_SIGNED_RSA, key, NOW + 60)
+    assert r is .Ok(v) && v.name_id == "user@example.com"
+        && v.assertion_signature_present
+        && !v.response_signature_present
+    // Same key pinned as a certificate verifies identically.
+    let cert_key_r = saml_idp_key_from_certificate_b64(SAML_RSA_CERT)
+    assert cert_key_r is .Ok(ck) && ck.kind == "rsa"
+        && saml_keyed_verify(SAML_SIGNED_RSA, ck, NOW + 60) is .Ok(_)
+    // A different RSA key refuses: digest matches, signature
+    // does not verify under the wrong key.
+    let wrong_r = saml_idp_key_from_spki_b64(SAML_RSA_WRONG_SPKI)
+    assert wrong_r is .Ok(wk)
+        && saml_keyed_verify(SAML_SIGNED_RSA, wk, NOW + 60)
+            is .Err(m) && m.contains("does not verify")
+    // The keyless entry point still fails closed on the very
+    // same, genuinely signed response.
+    assert saml_verify(SAML_SIGNED_RSA, saml_pending(), NOW + 60, 60)
+        is .Err(m2) && m2.contains("not implemented")
+    // Expected AuthnContext variant.
+    assert verify_saml_response_with_key_and_context(
+        SAML_SIGNED_RSA, saml_sp(), saml_idp(), key, saml_pending(),
+        .None, SESSION_HASH,
+        "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport",
+        NOW + 60, 60) is .Ok(_)
+    assert verify_saml_response_with_key_and_context(
+        SAML_SIGNED_RSA, saml_sp(), saml_idp(), key, saml_pending(),
+        .None, SESSION_HASH,
+        "urn:oasis:names:tc:SAML:2.0:ac:classes:SmartcardPKI",
+        NOW + 60, 60) is .Err(m3) && m3.contains("AuthnContextClassRef")
+}
+
+test "saml xmldsig ecdsa signatures verify with pinned keys" {
+    let p256_r = saml_idp_key_from_spki_b64(SAML_P256_SPKI)
+    assert p256_r is .Ok(k) && k.kind == "ecdsa-p256"
+        && saml_keyed_verify(SAML_SIGNED_P256, k, NOW + 60)
+            is .Ok(v) && v.name_id == "user@example.com"
+    let p256_cert_r = saml_idp_key_from_certificate_b64(SAML_P256_CERT)
+    assert p256_cert_r is .Ok(ck) && ck.kind == "ecdsa-p256"
+        && saml_keyed_verify(SAML_SIGNED_P256, ck, NOW + 60) is .Ok(_)
+    let p384_r = saml_idp_key_from_spki_b64(SAML_P384_SPKI)
+    assert p384_r is .Ok(k2) && k2.kind == "ecdsa-p384"
+        && saml_keyed_verify(SAML_SIGNED_P384, k2, NOW + 60) is .Ok(_)
+    // Cross-curve and cross-family keys refuse.
+    assert p256_r is .Ok(k3)
+        && saml_keyed_verify(SAML_SIGNED_P384, k3, NOW + 60) is .Err(_)
+    assert saml_keyed_verify(SAML_SIGNED_P256, saml_rsa_key(),
+        NOW + 60) is .Err(m) && m.contains("does not match the pinned")
+    assert p384_r is .Ok(k4)
+        && saml_keyed_verify(SAML_SIGNED_RSA, k4, NOW + 60) is .Err(_)
+}
+
+test "saml xmldsig inclusive namespaces pretty and double signed verify" {
+    let key = saml_rsa_key()
+    assert saml_keyed_verify(SAML_SIGNED_INCLUSIVE, key, NOW + 60)
+        is .Ok(_)
+    assert saml_keyed_verify(SAML_SIGNED_PRETTY, key, NOW + 60)
+        is .Ok(_)
+    let both = saml_keyed_verify(SAML_SIGNED_BOTH, key, NOW + 60)
+    assert both is .Ok(v) && v.response_signature_present
+        && v.assertion_signature_present && v.signatures.len() == 2
+}
+
+test "saml xmldsig tampered assertion and values are refused" {
+    let key = saml_rsa_key()
+    // Identity tamper after signing: digest mismatch.
+    let tampered_name = SAML_SIGNED_RSA.replace(
+        "user@example.com</saml:NameID>",
+        "admin@example.com</saml:NameID>")
+    assert saml_keyed_verify(tampered_name, key, NOW + 60)
+        is .Err(m) && m.contains("digest does not match")
+    // Attribute tamper (group escalation) after signing.
+    let tampered_group = SAML_SIGNED_RSA.replace(
+        ">devs</saml:AttributeValue>", ">root</saml:AttributeValue>")
+    assert saml_keyed_verify(tampered_group, key, NOW + 60) is .Err(_)
+    // Audience tamper after signing.
+    let tampered_aud = SAML_SIGNED_RSA.replace(
+        "<saml:Audience>https://app.example.com/saml</saml:Audience>",
+        "<saml:Audience>https://app.example.com/saml</saml:Audience><saml:Audience>https://evil.example.com</saml:Audience>")
+    assert saml_keyed_verify(tampered_aud, key, NOW + 60) is .Err(_)
+    // DigestValue replaced with a valid-base64 zero digest.
+    let zero_digest = SAML_SIGNED_RSA.replace(
+        "L0NcJEvMJdDvFinFPF4g/Axpu0PvCFIHPchWj+cwmxw=",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    assert zero_digest != SAML_SIGNED_RSA
+        && saml_keyed_verify(zero_digest, key, NOW + 60)
+            is .Err(m2) && m2.contains("digest does not match")
+    // SignatureValue bit flip (first base64 char swapped).
+    let sig_pos = (try SAML_SIGNED_RSA.find("<ds:SignatureValue>")).ok()
+    assert sig_pos is .Some(_)
+    let sp = (sig_pos ?? 0) + 19
+    let flipped = "${SAML_SIGNED_RSA[0..sp]}${if SAML_SIGNED_RSA.byte(sp) == 65 { "B" } else { "A" }}${SAML_SIGNED_RSA[sp + 1..SAML_SIGNED_RSA.len()]}"
+    assert saml_keyed_verify(flipped, key, NOW + 60)
+        is .Err(m3) && m3.contains("does not verify")
+    // Reference repointed at the response: shape refusal, the
+    // signed assertion is not silently re-scoped.
+    let repointed = SAML_SIGNED_RSA.replace(
+        "URI=\"#_assert1\"", "URI=\"#_resp1\"")
+    assert saml_keyed_verify(repointed, key, NOW + 60) is .Err(_)
+    let padded_ref = SAML_SIGNED_RSA.replace(
+        "URI=\"#_assert1\"", "URI=\"#_assert1 \"")
+    assert saml_keyed_verify(padded_ref, key, NOW + 60) is .Err(_)
+}
+
+test "saml xmldsig wrapping shapes are refused" {
+    let key = saml_rsa_key()
+    // Second (unsigned) assertion injected before the signed
+    // one: the consumed assertion can never be the unsigned
+    // twin of a signed one.
+    let twin = SAML_SIGNED_RSA.replace(
+        "<saml:Assertion ID=\"_assert1\"",
+        "<saml:Assertion ID=\"_evil1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer></saml:Assertion><saml:Assertion ID=\"_assert1\"")
+    assert saml_keyed_verify(twin, key, NOW + 60) is .Err(_)
+    // Duplicate ID: response renamed to the assertion ID, so a
+    // fragment resolver could name either element.
+    let dup_id = SAML_SIGNED_RSA.replace(
+        "ID=\"_resp1\"", "ID=\"_assert1\"")
+    assert saml_keyed_verify(dup_id, key, NOW + 60)
+        is .Err(m) && m.contains("duplicate")
+    // Signature transplanted out of the assertion to response
+    // scope (reference still names the assertion).
+    let sig_start = (try SAML_SIGNED_RSA.find("<ds:Signature")).ok() ?? 0
+    let sig_end = ((try SAML_SIGNED_RSA.find("</ds:Signature>")).ok() ?? 0) + 15
+    let sig_xml = SAML_SIGNED_RSA[sig_start..sig_end]
+    let without = "${SAML_SIGNED_RSA[0..sig_start]}${SAML_SIGNED_RSA[sig_end..SAML_SIGNED_RSA.len()]}"
+    let transplanted = without.replace(
+        "<samlp:Status>", "${sig_xml}<samlp:Status>")
+    assert saml_keyed_verify(transplanted, key, NOW + 60) is .Err(_)
+    // Assertion signature duplicated inside the assertion.
+    let doubled = SAML_SIGNED_RSA.replace(
+        "</ds:Signature>", "</ds:Signature>${sig_xml}")
+    assert saml_keyed_verify(doubled, key, NOW + 60) is .Err(_)
+}
+
+test "saml xmldsig weak and unknown algorithms are refused" {
+    let key = saml_rsa_key()
+    let sha1_sig = SAML_SIGNED_RSA.replace(
+        "xmldsig-more#rsa-sha256", "xmldsig#rsa-sha1")
+    assert saml_keyed_verify(sha1_sig, key, NOW + 60)
+        is .Err(m) && m.contains("signature method is refused")
+    let sha1_digest = SAML_SIGNED_RSA.replace(
+        "xmlenc#sha256", "xmldsig#sha1")
+    assert saml_keyed_verify(sha1_digest, key, NOW + 60)
+        is .Err(m2) && m2.contains("digest method is refused")
+    let inclusive_c14n = SAML_SIGNED_RSA.replace(
+        "CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"",
+        "CanonicalizationMethod Algorithm=\"http://www.w3.org/TR/2001/REC-xml-c14n-20010315\"")
+    assert saml_keyed_verify(inclusive_c14n, key, NOW + 60) is .Err(_)
+    let xpath_transform = SAML_SIGNED_RSA.replace(
+        "xmldsig#enveloped-signature", "REC-xpath-19991116")
+    assert saml_keyed_verify(xpath_transform, key, NOW + 60) is .Err(_)
+    let hmac = SAML_SIGNED_RSA.replace(
+        "xmldsig-more#rsa-sha256", "xmldsig-more#hmac-sha256")
+    assert saml_keyed_verify(hmac, key, NOW + 60) is .Err(_)
+}
+
+test "saml xmldsig signed but expired or wrong audience still refused" {
+    let key = saml_rsa_key()
+    // Genuinely signed for another SP: signature verifies, the
+    // audience profile check refuses (AND semantics unchanged).
+    assert saml_keyed_verify(SAML_SIGNED_WRONG_AUDIENCE, key,
+        NOW + 60) is .Err(m) && m.contains("audience")
+    // Genuinely signed but presented after Conditions expiry.
+    let pending = saml_pending()
+    pending.expires_at = NOW + 900
+    assert verify_saml_response_with_key(SAML_SIGNED_RSA, saml_sp(),
+        saml_idp(), key, pending, .None, SESSION_HASH, NOW + 660, 0)
+        is .Err(m2) && m2.contains("conditions window")
+}
+
+test "saml xmldsig pinned key constructors refuse weak material" {
+    // 1024-bit RSA modulus is below the policy floor.
+    let modulus_128 = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 128 { break }
+        modulus_128.push(255)
+        i = i + 1
+    }
+    assert saml_idp_key_rsa(b64_encode(modulus_128), "AQAB") is .Err(_)
+    assert saml_idp_key_rsa("not!base64", "AQAB") is .Err(_)
+    assert saml_idp_key_from_spki_b64("AAAA") is .Err(_)
+    assert saml_idp_key_from_certificate_b64(SAML_RSA_SPKI) is .Err(_)
+    assert saml_idp_key_from_spki_b64(SAML_RSA_CERT) is .Err(_)
+    // EC point not on P-256.
+    let ones = Vec.new<u8>()
+    i = 0
+    loop {
+        if i >= 32 { break }
+        ones.push(1)
+        i = i + 1
+    }
+    assert saml_idp_key_ec_p256(b64_encode(ones), b64_encode(ones))
+        is .Err(m) && m.contains("not on the curve")
+    assert saml_idp_key_ec_p384(b64_encode(ones), b64_encode(ones))
+        is .Err(_)
+}
+
+test "xml exclusive canonicalization vectors" {
+    // Unused namespace dropped, attributes sorted, empty
+    // element paired.
+    assert xml_exc_canonicalize_document(
+        "<a xmlns=\"urn:x\" xmlns:u=\"urn:unused\" b=\"2\" a=\"1\"><c/></a>")
+        is .Ok(v) && v == "<a xmlns=\"urn:x\" a=\"1\" b=\"2\"><c></c></a>"
+    // Visibly utilized prefix rendered once at first use.
+    assert xml_exc_canonicalize_document(
+        "<p:a xmlns:p=\"urn:p\" xmlns:q=\"urn:q\"><p:b q:x=\"1\">t</p:b></p:a>")
+        is .Ok(v2) && v2 == "<p:a xmlns:p=\"urn:p\"><p:b xmlns:q=\"urn:q\" q:x=\"1\">t</p:b></p:a>"
+    // Default namespace undeclaration under a default-ns parent.
+    assert xml_exc_canonicalize_document(
+        "<a xmlns=\"urn:x\"><b xmlns=\"\">t</b></a>")
+        is .Ok(v3) && v3 == "<a xmlns=\"urn:x\"><b xmlns=\"\">t</b></a>"
+    // Entity and character references canonicalize to the
+    // escaped character data; CR becomes a character reference.
+    assert xml_exc_canonicalize_document(
+        "<a>x &amp; &lt;y&gt; &#xD;z</a>")
+        is .Ok(v4) && v4 == "<a>x &amp; &lt;y&gt; &#xD;z</a>"
+    // Mixed content order is preserved.
+    assert xml_exc_canonicalize_document(
+        "<a>1<b/>2<c/>3</a>")
+        is .Ok(v5) && v5 == "<a>1<b></b>2<c></c>3</a>"
+    assert xml_exc_canonicalize_document("<a><!--x--></a>") is .Err(_)
+}
+const SAML_SIGNED_RSA_SHA512: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha512\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha512\"/><ds:DigestValue>BZM+GvE9IHq9Nu/8oqZCbqE7jOwnevsPh+glH9oqJda09ga4CTjmiTsjSXH2OVY8BUzzZdBh4aHXy6RNKrNrmQ==</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>YmeGq19xifpFg3NUmpauo+6AVQZksWB+Bu7bsp7xY20i+vtp6JgPSdsOx5GH0kBMG+WzaxKAn+hyA61Ltl/V8qyPUJZ+4VWrSYd6ff8MMcPin/jqmRW+M0nrr4bz8BzraFyYbP6BtGXax3KYSEemYP0KjQLKRnczuMEQLAeuSaAAqoz2WZQ8NnovK9jgaLi/AXCJUzH0GvvAeanwbOJ31zmNYZZV4FzSf5TWCzktnZmSjXaS9NBCrvFh/16n/NTIj16pZNg+9pBa0dPOa5rxB/VPRNB4y7/cGtoOtBimJGfIPnHe6X2Z5TbQGM0IxjBtqYyMQe2BqAl9iJgkT5PlVQ==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+const SAML_SIGNED_P256_SHA512: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha512\"/><ds:DigestValue>BZM+GvE9IHq9Nu/8oqZCbqE7jOwnevsPh+glH9oqJda09ga4CTjmiTsjSXH2OVY8BUzzZdBh4aHXy6RNKrNrmQ==</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>chTs4KtiSuyxqt3oXZbMTvYmSr6o06bc3FMIvuxEOEEUGS+TKqDmenENHs7MG/8dATCncpkMaHWadXq/lP3QBA==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+const SAML_SIGNED_DEFAULT_NS: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><Assertion xmlns=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><Issuer>https://idp.example.com/entity</Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>tXd+gHT4Z+A5A90qdauPGYzKgujM0xe+G86vD5WyCUY=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>d7rU8Zh6zAgK03hWNLL/9ZR5966GOwJvrk1etmXNpePvz9P7b3/1gm5n9gD9t0gO7Msmjtt9jfkn99BKIJbgWpcRyRoW8AkFcvikxY37ge9rKGpb06gi2CkTqxSuZ1QJPds7b6yJtZXZ6JFb2ToE1B0QEn2wr4iwq+9M5CSdsnv5K49j8wk9XXbABhiBMtBaHPSh7DY9rwwdLuM1BQuY7UMFTuGDv55i+dIG/yLZuiAWEQmUZod/rs3pHjGZldGYd1vjEurYX1lAu6VqVMWSCdw/u8Wjq0gYbfjpwEHTuHUXvnMi3W/kjtPrDP5iCK4MhjnlJBH7Mf1D7gdjYZK8oQ==</ds:SignatureValue></ds:Signature><Subject><NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</NameID><SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></SubjectConfirmation></Subject><Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><AudienceRestriction><Audience>https://app.example.com/saml</Audience></AudienceRestriction></Conditions><AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><AuthnContext><AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</AuthnContextClassRef></AuthnContext></AuthnStatement><AttributeStatement><Attribute Name=\"email\"><AttributeValue>user@example.com</AttributeValue></Attribute><Attribute Name=\"groups\"><AttributeValue>admins</AttributeValue><AttributeValue>devs</AttributeValue></Attribute></AttributeStatement></Assertion></samlp:Response>"
+const SAML_SIGNED_XML_LANG: str = "<samlp:Response xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ID=\"_resp1\" xml:lang=\"en\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\" Destination=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><samlp:Status><samlp:StatusCode Value=\"urn:oasis:names:tc:SAML:2.0:status:Success\"/></samlp:Status><saml:Assertion ID=\"_assert1\" Version=\"2.0\" IssueInstant=\"2030-01-01T00:00:00Z\"><saml:Issuer>https://idp.example.com/entity</saml:Issuer><ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/><ds:Reference URI=\"#_assert1\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue>L0NcJEvMJdDvFinFPF4g/Axpu0PvCFIHPchWj+cwmxw=</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>xQ8NVOrphoPIluFE48MR58w0BhIzM7NW6XYl843j00nTDbz3t5ZazCLU/bpPsnroLQxEefIFXvVz7h2TW6c4i9+oi7UwDq/o5wU6g9Gp8ZHOPSQY+s5z3vMo3YX8VwZhVhJDOP4765uxerGiYdnRxc5ZQnG8ZAObQuKii4YBb0d3D7ZNKOodNmMAWbr9rewhtG+ss99f9j9iBdD3Uc/Ts/YHIl/1ejxIIQIF5PXr9p/e4Lr1ljyI0A4CsFkpkrcLFzlE08MQazkQSZAn5fiBjYwNqDXa3y1SPmt9jbkL6jTqlV+9dHBKiYAzK0on49eEBy0K09ueHjnyGC3WSwGCjQ==</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID Format=\"urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress\">user@example.com</saml:NameID><saml:SubjectConfirmation Method=\"urn:oasis:names:tc:SAML:2.0:cm:bearer\"><saml:SubjectConfirmationData NotOnOrAfter=\"2030-01-01T00:05:00Z\" Recipient=\"https://app.example.com/saml/acs\" InResponseTo=\"_abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ\"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore=\"2030-01-01T00:00:00Z\" NotOnOrAfter=\"2030-01-01T00:10:00Z\"><saml:AudienceRestriction><saml:Audience>https://app.example.com/saml</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement AuthnInstant=\"2029-12-31T23:59:00Z\" SessionIndex=\"sess-1\"><saml:AuthnContext><saml:AuthnContextClassRef>urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport</saml:AuthnContextClassRef></saml:AuthnContext></saml:AuthnStatement><saml:AttributeStatement><saml:Attribute Name=\"email\"><saml:AttributeValue>user@example.com</saml:AttributeValue></saml:Attribute><saml:Attribute Name=\"groups\"><saml:AttributeValue>admins</saml:AttributeValue><saml:AttributeValue>devs</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion></samlp:Response>"
+
+test "saml xmldsig sha512 default namespace and xml lang verify" {
+    let key = saml_rsa_key()
+    assert saml_keyed_verify(SAML_SIGNED_RSA_SHA512, key, NOW + 60)
+        is .Ok(_)
+    // ECDSA with a digest longer than the curve: FIPS 186-4
+    // leftmost-bits truncation.
+    let p256_r = saml_idp_key_from_spki_b64(SAML_P256_SPKI)
+    assert p256_r is .Ok(k)
+        && saml_keyed_verify(SAML_SIGNED_P256_SHA512, k, NOW + 60)
+            is .Ok(_)
+    // Assertion in the default namespace, children unprefixed.
+    assert saml_keyed_verify(SAML_SIGNED_DEFAULT_NS, key, NOW + 60)
+        is .Ok(v) && v.name_id == "user@example.com"
+    // xml:lang on the Response is not inherited into the
+    // assertion canonical form (exclusive c14n).
+    assert saml_keyed_verify(SAML_SIGNED_XML_LANG, key, NOW + 60)
+        is .Ok(_)
+    // Whitespace-wrapped SignatureValue base64 (IdPs wrap at
+    // 64 columns) and an attacker KeyInfo cert: the pinned key
+    // decides, KeyInfo is ignored.
+    let wrapped = SAML_SIGNED_RSA.replace(
+        "</ds:SignatureValue>",
+        "</ds:SignatureValue><ds:KeyInfo><ds:X509Data><ds:X509Certificate>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ds:X509Certificate></ds:X509Data></ds:KeyInfo>")
+    assert saml_keyed_verify(wrapped, key, NOW + 60) is .Ok(_)
+    let sig_pos = (try SAML_SIGNED_RSA.find("<ds:SignatureValue>")).ok() ?? 0
+    let cut = sig_pos + 19 + 64
+    let newline_wrapped = "${SAML_SIGNED_RSA[0..cut]}\n${SAML_SIGNED_RSA[cut..SAML_SIGNED_RSA.len()]}"
+    assert saml_keyed_verify(newline_wrapped, key, NOW + 60) is .Ok(_)
+}

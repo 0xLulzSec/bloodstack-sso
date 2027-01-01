@@ -6,9 +6,12 @@
 > WebAuthn, and SAML XML Signature verification against a pinned
 > IdP key (`verify_saml_response_signed`). This package is the
 > SCIM provisioning library plus SAML AuthnRequest generation and
-> fail-closed response shape/profile checks; its SAML verification
-> always returns `Err` and must never be used to log anyone in.
-> Do not duplicate OIDC/JWKS or XML-DSig here.
+> fail-closed response shape/profile checks, and -- since the
+> P0 hardening lane -- its own XML Signature verification
+> (`verify_saml_response_with_key`, pure Blood) against a
+> caller-pinned IdP key. The keyless `verify_saml_response`
+> still always returns `Err`. OIDC/JWKS stays in
+> `bloodstack-auth`; do not duplicate it here.
 
 Enterprise single sign-on and provisioning for Blood
 applications: SCIM 2.0 user and group resources with the RFC
@@ -163,25 +166,43 @@ stores state, and supplies the clock.
   SignedInfo must be exactly canonicalization, method, and
   Reference in order with no extra children anywhere in the
   signature, transforms must be exactly enveloped-signature
-  then exclusive-canonicalization with no transform children,
-  and digest/signature values must be base64 of the length
-  their algorithms require. `saml_signature_presence`
-  reports which scopes are signed.
+  then exclusive-canonicalization (an `InclusiveNamespaces`
+  `PrefixList` child is the one allowed transform/
+  canonicalization child), and digest/signature values must be
+  base64 of the length their algorithms require.
+  `saml_signature_presence` reports which scopes are signed.
+- **SAML XML Signature verification, pinned key.**
+  `verify_saml_response_with_key` (and the `_and_context`
+  variant) runs every profile check plus real XML-DSig
+  verification in pure Blood (`xmldsig.blood`): exclusive
+  canonicalization with `InclusiveNamespaces` support,
+  enveloped-signature transform, SHA-256/384/512 digests, and
+  RSA PKCS#1 v1.5 (2048-4096 bit) / ECDSA P-256 / P-384
+  signature verification. Pin the IdP key with
+  `saml_idp_key_rsa`, `saml_idp_key_ec_p256`/`_p384`,
+  `saml_idp_key_from_spki_b64`, or
+  `saml_idp_key_from_certificate_b64` (key extraction from a
+  pinned certificate; no chain validation -- the pin is the
+  trust anchor). The assertion signature must verify, a
+  response signature must verify when present, and no
+  `Signature` element in the document goes unverified.
+  `KeyInfo` is never trusted or fetched.
 
 ## Limits, stated plainly
 
-- **XML Signature verification is not implemented in this
-  stage.** Canonicalization and cryptographic verification
-  (XML-DSig) do not happen here, and the standard library
-  crypto module offers no RSA or ECDSA verification for the
-  signature algorithms IdPs use. Presence and shape checks are
-  not verification: `verify_saml_response` runs every profile
-  and presence check and then always returns `Err`, and
+- **Verification needs the pinned-key entry point.**
+  `verify_saml_response` has no trust anchor, runs every
+  profile and presence check, and then always returns `Err`;
   `parse_saml_response_unverified` returns data that must
-  never be trusted for sign-in. Do not build a login on this
-  stage yet; it exists so request generation, response shape
-  handling, and signature presence policy can be reviewed and
-  tested before verification lands.
+  never be trusted for sign-in. Sign-in goes through
+  `verify_saml_response_with_key` only. The verifier is pure
+  Blood (the standard library offers no RSA/ECDSA verify),
+  is not constant-time (it runs on public data only), accepts
+  exclusive c14n without comments only, and refuses SHA-1,
+  DSA, HMAC, RSA below 2048 bits, and EC curves other than
+  P-256/P-384. Certificate pinning extracts the key without
+  chain/expiry/name validation; rotation and expiry policy
+  are the caller's.
 - The SAML HTTP-Redirect binding is not generated; it needs
   raw DEFLATE. The POST binding carries the same AuthnRequest
   without compression. Encrypted assertions are refused.
@@ -193,9 +214,8 @@ stores state, and supplies the clock.
   uniqueness checks, and storage semantics. There is no OIDC,
   OAuth2, JWKS, or refresh-token support in this package; that
   production path is `bloodstack-auth` (see the banner above).
-  Replay defence likewise belongs to the production
-  verifier/caller store, since this package never accepts a
-  response; it supplies the material and protocol:
+  Replay defence belongs to the caller store; this package
+  supplies the material and protocol:
   `saml_replay_key` (SHA-256 over issuer, SP entity, assertion ID)
   and `saml_replay_expires_at`. Consume the pending record by
   browser-session hash atomically before verify, check-and-insert
@@ -293,11 +313,13 @@ let pending = bloodstack_sso.saml_pending_from_request(request)
 // Serve request.post_form_html; store pending keyed by
 // session_hash. On the ACS POST, split the body with
 // parse_saml_acs_post, consume pending atomically by
-// session_hash, then verify once. Verification fails closed in
-// this stage (see Limits), so this refuses every response today.
-let response = bloodstack_sso.verify_saml_response(
-    response_xml, sp, idp, pending, presented_relay_state,
-    session_hash, now, 60)?
+// session_hash, then verify once against the pinned IdP key
+// (from IdP metadata, configured out of band).
+let idp_key = bloodstack_sso.saml_idp_key_from_certificate_b64(
+    idp_signing_cert_b64)?
+let response = bloodstack_sso.verify_saml_response_with_key(
+    response_xml, sp, idp, idp_key, pending,
+    presented_relay_state, session_hash, now, 60)?
 ```
 
 `now` is Unix seconds from the caller's clock. Functions that
@@ -318,7 +340,10 @@ A complete runnable walkthrough lives in `main.blood`
 - `filter.blood` — filter parser, canonical form, evaluator.
 - `saml.blood` — ISO 8601 timestamps, strict XML parser,
   AuthnRequest generation, response parsing, signature
-  presence policy, fail-closed verification.
+  presence policy, profile verification.
+- `xmldsig.blood` — exclusive canonicalization, enveloped
+  transform, SHA-2 digests, pure-Blood RSA/ECDSA verification,
+  pinned-key constructors (raw, SPKI, certificate).
 - `replay.blood` — reference pending-consume and replay
   stores (in-memory, strict file form, fail-closed).
 - `docs/INTEROP.md` — SAML interop gaps stated as refusals.

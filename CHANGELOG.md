@@ -5,6 +5,34 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- SAML XML Signature verification in pure Blood (`xmldsig.blood`):
+  exclusive canonicalization with `InclusiveNamespaces` support,
+  enveloped-signature transform, SHA-256/384/512 digests, RSA
+  PKCS#1 v1.5 (2048-4096 bit) and ECDSA P-256/P-384 verification
+  against a caller-pinned IdP key via
+  `verify_saml_response_with_key` /
+  `verify_saml_response_with_key_and_context`. Pinned-key
+  constructors: `saml_idp_key_rsa`, `saml_idp_key_ec_p256`,
+  `saml_idp_key_ec_p384`, `saml_idp_key_from_spki_b64`,
+  `saml_idp_key_from_certificate_b64`. `XmlNode` gains ordered
+  `text_segments` (mixed-content order for canonicalization).
+  The keyless `verify_saml_response` still always returns `Err`.
+
+## [0.1.2] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.1.1] - 2027-01-01
+
+### Added
+
+- NOTICE file with copyright and license attribution, added after the v0.1.0 tag; patch release so the tagged tree carries it.
+
+
 ## [0.1.0] - 2027-01-01
 
 - Audit fixes: SAML ECDSA `SignatureMethod` allowlist uses the

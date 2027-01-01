@@ -1,33 +1,32 @@
 # SAML interop gaps, stated plainly
 
 This package is the SCIM provisioning library plus SAML
-AuthnRequest generation and fail-closed response shape/profile
-checks. **Its SAML verification always returns `Err`; the
-production sign-in path is `bloodstack-auth`.** The gaps below
-are therefore of two kinds: shapes this package refuses before
-the production verifier ever sees them, and work the caller
-still owns. Nothing here is a silent fallback: every gap
-refuses typed or fails closed, never downgrades.
+AuthnRequest generation, fail-closed response shape/profile
+checks, and XML Signature verification against a caller-pinned
+IdP key (`verify_saml_response_with_key`). The keyless
+`verify_saml_response` always returns `Err`. The gaps below
+are shapes this package refuses and work the caller still
+owns. Nothing here is a silent fallback: every gap refuses
+typed or fails closed, never downgrades.
 
 ## Canonicalization and signature shape
 
 - Exclusive canonicalization without comments
   (`http://www.w3.org/2001/10/xml-exc-c14n#`) is the only
   accepted `CanonicalizationMethod` and the only accepted
-  second transform, after enveloped-signature, in that order,
-  with no transform children. Inclusive c14n, `#WithComments`
-  on either side, and an `InclusiveNamespaces` `PrefixList`
-  child all refuse. An IdP configured for inclusive c14n will
-  not interoperate until it is switched to exclusive.
-- This package does not render canonicalized bytes at all:
-  c14n rendering and cryptographic verification live in the
-  production verifier (`bloodstack-auth`), which this package
-  must not duplicate. Namespace rendering details that only
-  matter at that layer (visibly-utilized namespaces, default
-  namespace handling, attribute ordering) are that verifier's
-  contract, not re-decided here; the shape policy above is
-  kept identical to what it executes so a response cannot pass
-  here and mean something else there.
+  second transform, after enveloped-signature, in that order.
+  An `InclusiveNamespaces` `PrefixList` child is accepted on
+  either and honored. Inclusive c14n and `#WithComments` on
+  either side refuse. An IdP configured for inclusive c14n
+  will not interoperate until it is switched to exclusive.
+- Canonicalization is rendered here (`xmldsig.blood`):
+  visibly-utilized namespaces only, default-namespace
+  undeclaration, attributes sorted by namespace URI then
+  local name, mixed-content order preserved. Ancestor
+  `xml:lang`/`xml:space` are not inherited at the apex, per
+  exclusive c14n; an IdP signer that inherits them (inclusive
+  behavior) will fail digest/signature verification and
+  refuse, never silently pass.
 - `xml:lang` and `xml:space` parse with bounded values (they
   are c14n-visible attributes); every other `xml:*` attribute,
   `xml:id` under any prefix, and binding the XML namespace to
@@ -38,9 +37,12 @@ refuses typed or fails closed, never downgrades.
   percent-encoded, xpointer, external, and padded spellings
   refuse). RSA/ECDSA with SHA-256/384/512 and SHA-256/384/512
   digests only; SHA-1, DSA, and HMAC methods refuse.
-  `KeyInfo` is shape-checked and never trusted; key pinning
-  is the production verifier's job, and `RetrievalMethod`
-  (external key fetch) refuses.
+  `KeyInfo` is shape-checked and never trusted; the key is
+  pinned by the caller (raw components, SPKI, or a pinned
+  certificate whose key is extracted without chain
+  validation), and `RetrievalMethod` (external key fetch)
+  refuses. RSA below 2048 bits and EC curves other than
+  P-256/P-384 refuse at key construction and at verify.
 
 ## Message and profile shape
 

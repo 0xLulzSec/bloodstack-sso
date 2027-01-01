@@ -1,7 +1,7 @@
 /// SCIM 2.0 provisioning resources and filters, and SAML 2.0 Web Browser SSO message handling for Blood applications.
 Package {
     name: "bloodstack_sso"
-    version: "0.1.0"
+    version: "0.1.2"
     caps: []
     deps: []
 }
